@@ -1,8 +1,10 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { LazyMotion, domAnimation } from 'motion/react'
 import { DesktopIslandSurface } from './components/DesktopIslandSurface'
 import { OfflineCanvas } from './components/OfflineCanvas'
+import { type OmniboxFocusSignal } from './components/Omnibox'
 import { Sidebar, type NavTab } from './components/Sidebar'
+import { ToastHost } from './components/ToastHost'
 import { TopBar } from './components/TopBar'
 import { useLoomState } from './hooks/useLoomState'
 import { I18nProvider, useI18n } from './i18n'
@@ -40,7 +42,16 @@ function LoomShell() {
   const [tab, setTab] = useState<NavTab>('missions')
   const [theme, setTheme] = useState<'dark' | 'light'>('dark')
   const [profile, setProfile] = useState<UserProfile>(loadProfile)
+  const [omniboxFocusSignal, setOmniboxFocusSignal] = useState<OmniboxFocusSignal>({
+    seq: 0,
+    insertSlash: false,
+  })
   const loom = useLoomState()
+
+  const focusOmnibox = useCallback((insertSlash: boolean) => {
+    setTab('missions')
+    setOmniboxFocusSignal((prev) => ({ seq: prev.seq + 1, insertSlash }))
+  }, [])
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme)
@@ -53,6 +64,31 @@ function LoomShell() {
       /* ignore storage errors */
     }
   }, [profile])
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable ||
+          Boolean(target.closest('[contenteditable="true"]')))
+      ) {
+        return
+      }
+      const isSlash = e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey
+      const isPalette = (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k'
+      const isNewShortcut = !e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === 'n'
+      if (isSlash || isPalette || isNewShortcut) {
+        e.preventDefault()
+        focusOmnibox(isSlash)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [focusOmnibox])
 
   if (loom.isOffline) {
     return (
@@ -80,7 +116,10 @@ function LoomShell() {
       <Sidebar
         activeTab={tab}
         onSelect={handleSelectTab}
-        onNewMission={() => handleSelectTab('missions')}
+        onNewMission={() => {
+          playLoomSound('click')
+          focusOmnibox(false)
+        }}
         profileName={profile.name}
       />
 
@@ -132,6 +171,7 @@ function LoomShell() {
               imageError={loom.imageError}
               defaultSensitivity={profile.defaultSensitivity}
               liveEvent={loom.liveEvent}
+              omniboxFocusSignal={omniboxFocusSignal}
               onDismissImage={loom.dismissGeneratedImage}
               onDismissSessionBrief={loom.clearSessionBrief}
               onCreateMission={loom.createMission}
@@ -150,7 +190,15 @@ function LoomShell() {
             />
           )}
           {tab === 'telemetry' && <TelemetryView telemetry={loom.telemetry} />}
-          {tab === 'knowledge' && <KnowledgeView skills={loom.skills} />}
+          {tab === 'knowledge' && (
+            <KnowledgeView
+              skills={loom.skills}
+              workspaces={loom.workspaces}
+              claudehub={loom.claudehub}
+              onCompileCapsule={loom.compileContextCapsule}
+              onPreviewRoute={loom.previewRoute}
+            />
+          )}
           {tab === 'security' && (
             <SecurityView
               devices={loom.devices}
@@ -173,6 +221,7 @@ function LoomShell() {
           )}
         </main>
       </div>
+      <ToastHost />
     </div>
   )
 }

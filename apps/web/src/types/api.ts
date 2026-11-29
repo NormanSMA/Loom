@@ -335,3 +335,56 @@ export interface CachedSnapshot {
   telemetry: TelemetrySnapshot | null
   claudehub: ClaudeHubBridge | null
 }
+
+export interface CompileCapsulePayload {
+  repo_root?: string
+  project_slug?: string
+  objective: string
+  allowed_files?: string[]
+}
+
+export interface ContextCapsule {
+  project_name: string
+  memory_mode: string
+  contract_path?: string | null
+  status_path?: string | null
+  decisions_path?: string | null
+  design_tokens: string[] | Record<string, string>
+  allowed_files: string[]
+  rendered_prompt: string
+}
+
+export type RouteRole =
+  | 'architect'
+  | 'explorer'
+  | 'implementer'
+  | 'reviewer'
+  | 'long_context'
+  | 'fast_free'
+  | 'image_gen'
+
+export type RouteSensitivity = 'public' | 'internal' | 'confidential'
+
+export interface RoutePreviewPayload {
+  role: RouteRole
+  sensitivity: RouteSensitivity
+  estimated_tokens?: number
+}
+
+export interface RouteQuotaSnapshot {
+  claudehub_connected?: boolean
+  level?: number | null
+  level_label?: string | null
+  today_fresh?: number | null
+  note?: string | null
+  [key: string]: unknown
+}
+
+export interface RoutePreviewResponse {
+  provider_id: string
+  reason: string
+  fallback_chain: string[]
+  sensitivity: RouteSensitivity | string
+  blocked_free_providers: string[]
+  quota: RouteQuotaSnapshot | string | null
+}

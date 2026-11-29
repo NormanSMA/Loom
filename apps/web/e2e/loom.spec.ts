@@ -11,6 +11,14 @@ test.describe('Loom UI E2E', () => {
     await page.goto('/')
     await expect(page.getByRole('heading', { name: 'Centro de misiones' })).toBeVisible()
 
+    const collapseSidebar = page.getByRole('button', { name: 'Colapsar barra lateral' })
+    if (await collapseSidebar.isVisible()) {
+      await collapseSidebar.click()
+      await expect(page.getByRole('button', { name: 'Expandir barra lateral' })).toBeVisible()
+      await page.getByRole('button', { name: 'Expandir barra lateral' }).click()
+      await expect(collapseSidebar).toBeVisible()
+    }
+
     // Check zero horizontal overflow across all tabs + Settings
     for (const tabLabel of ['Conectores', 'Telemetría', 'Memoria', 'Seguridad', 'Misiones']) {
       await page.locator('button:visible', { hasText: tabLabel }).first().click()
@@ -73,8 +81,20 @@ test.describe('Loom UI E2E', () => {
       .poll(() => page.evaluate(() => document.documentElement.getAttribute('data-theme')))
       .toBe('light')
 
-    // Filter skills in Memoria
+    // Filter skills & Context/Route Lab in Memoria
     await page.locator('button:visible', { hasText: 'Memoria' }).first().click()
+    await expect(page.getByText('Laboratorio de contexto, enrutador y análisis')).toBeVisible()
+    await page.getByLabel('Objetivo').fill('Auditar diseño unificado')
+    await page.getByRole('button', { name: 'Compilar cápsula' }).click()
+    await expect(page.getByText(/Objetivo: Auditar diseño unificado/)).toBeVisible()
+    await page.getByRole('button', { name: 'Confidencial' }).click()
+    await page.getByRole('button', { name: 'Simular ruta' }).click()
+    await expect(page.getByText('Proveedores gratuitos bloqueados')).toBeVisible()
+    const labFits = await page.evaluate(
+      () => document.documentElement.scrollWidth <= window.innerWidth + 1,
+    )
+    expect(labFits, 'overflow on Knowledge Lab').toBe(true)
+
     await page.getByRole('button', { name: 'agents' }).click()
     await expect(page.getByText('code-review')).toBeVisible()
 
@@ -108,14 +128,15 @@ test.describe('Loom UI E2E', () => {
     await page.locator('button:visible', { hasText: 'Misiones' }).first().click()
     await expect(page.getByRole('heading', { name: 'Centro de misiones' })).toBeVisible()
 
-    // Slash command /orquestar flow: autocomplete, questionnaire, DAG plan approval, and /retomar
+    // Slash command /orquestar flow: quick / button, autocomplete, questionnaire, DAG plan approval, and /retomar
+    await page.getByRole('button', { name: 'Abrir comandos slash' }).click()
     const omnibox = page.getByRole('combobox', { name: /Describe una misión/ })
-    await omnibox.fill('/')
     await expect(page.getByRole('listbox')).toBeVisible()
     await page.getByRole('option', { name: /\/orquestar/ }).click()
     await expect(omnibox).toHaveValue('/orquestar ')
     await omnibox.fill('/orquestar Orquestar dashboard interactivo')
     await page.getByRole('button', { name: 'Despachar' }).click()
+    await expect(page.getByText('Misión despachada')).toBeVisible()
 
     await expect(page.getByRole('heading', { name: 'Cuestionario de diseño' })).toBeVisible()
     const questionnaireFits = await page.evaluate(

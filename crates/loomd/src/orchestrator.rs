@@ -9,6 +9,7 @@ use base64::engine::general_purpose::STANDARD;
 use chrono::Utc;
 use loom_core::gates::validate_raster_image;
 use loom_core::obsidian::{ResumeBrief, default_vault_dir, resume_project};
+use loom_core::providers::default_model_presets;
 use loom_core::skills::SkillIndex;
 use loom_drivers::image_gen::{
     ImageBackend, ImageGenRequest, ImageSeriesBrief, ImageSeriesItem, build_correlated_prompt,
@@ -130,13 +131,28 @@ pub fn build_questionnaire(
     ]
 }
 
-pub fn assemble_mission_plan(mission: &MissionView, unslop_available: bool) -> MissionPlan {
-    let orch_model = mission
-        .orchestrator_model
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("codex:gpt-6.1-terra:high")
+fn resolve_orchestrator_spec(raw: Option<&str>) -> (String, String) {
+    let trimmed = raw.map(str::trim).unwrap_or("");
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        return ("codex".to_string(), "codex:gpt-6.1-terra:high".to_string());
+    }
+    for preset in default_model_presets() {
+        if preset.id != "auto" && (preset.id == trimmed || preset.model == trimmed) {
+            return (preset.provider, preset.id);
+        }
+    }
+    let provider = trimmed
+        .split(':')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("codex")
         .to_string();
+    (provider, trimmed.to_string())
+}
+
+pub fn assemble_mission_plan(mission: &MissionView, unslop_available: bool) -> MissionPlan {
+    let (orch_provider, orch_model) =
+        resolve_orchestrator_spec(mission.orchestrator_model.as_deref());
 
     let secondary_model = mission
         .worker_models
@@ -164,7 +180,7 @@ pub fn assemble_mission_plan(mission: &MissionView, unslop_available: bool) -> M
         PlanWorkerSpec {
             id: "orchestrator".to_string(),
             role: "Orquestador principal".to_string(),
-            provider: "codex".to_string(),
+            provider: orch_provider,
             model: orch_model,
             fallback: None,
             task: format!(
@@ -460,13 +476,20 @@ pub async fn run_orchestrated_plan(mut ctx: OrchestrationContext) {
     )
     .await;
 
+    let codex_spec = plan
+        .workers
+        .first()
+        .filter(|w| w.provider == "codex")
+        .map(|w| w.model.as_str())
+        .unwrap_or("codex:gpt-6.1-terra:high");
+
     set_mission_state(
         &ctx,
         "running",
         AgentActivityState::Creating,
         None,
         "codex",
-        "Ejecutando orquestador principal codex gpt-6.1-terra:high",
+        &format!("Ejecutando orquestador principal {codex_spec}"),
     )
     .await;
 
@@ -478,7 +501,8 @@ pub async fn run_orchestrated_plan(mut ctx: OrchestrationContext) {
         ctx.vault_path.as_deref(),
     );
 
-    let codex_res = run_codex_orchestrator(&target_dir, &codex_prompt, &mut ctx.cancel_rx).await;
+    let codex_res =
+        run_codex_orchestrator(&target_dir, codex_spec, &codex_prompt, &mut ctx.cancel_rx).await;
     if check_cancelled(&ctx.cancel_rx) {
         finish_cancelled(&ctx, &provider_id, &mission.title).await;
         return;
@@ -835,10 +859,11 @@ async fn call_omniroute_fallback(
 
 async fn run_codex_orchestrator(
     target_dir: &Path,
+    model_spec: &str,
     prompt: &str,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> Result<loom_drivers::supervisor::RunResult, String> {
-    let (program, args) = build_codex_orchestrator_command(target_dir);
+    let (program, args) = build_codex_orchestrator_command(target_dir, model_spec);
     let spec = RunSpec {
         program,
         args,
@@ -907,7 +932,26 @@ fn build_gemini_cli_command(model: &str, prompt: &str) -> (String, Vec<String>) 
     )
 }
 
-fn build_codex_orchestrator_command(target_dir: &Path) -> (String, Vec<String>) {
+fn build_codex_orchestrator_command(target_dir: &Path, model_spec: &str) -> (String, Vec<String>) {
+    let mut parts = model_spec.split(':');
+    let first = parts.next().unwrap_or("");
+    let (model, effort) = if first == "codex" {
+        (
+            parts
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("gpt-6.1-terra"),
+            parts.next().filter(|s| !s.is_empty()).unwrap_or("high"),
+        )
+    } else if !first.is_empty() && first != "auto" {
+        (
+            first,
+            parts.next().filter(|s| !s.is_empty()).unwrap_or("high"),
+        )
+    } else {
+        ("gpt-6.1-terra", "high")
+    };
+
     let dir_arg = target_dir.to_string_lossy().to_string();
     let base_args = vec![
         "exec".to_string(),
@@ -915,9 +959,9 @@ fn build_codex_orchestrator_command(target_dir: &Path) -> (String, Vec<String>) 
         "-C".to_string(),
         dir_arg,
         "-m".to_string(),
-        "gpt-6.1-terra".to_string(),
+        model.to_string(),
         "-c".to_string(),
-        "model_reasoning_effort=high".to_string(),
+        format!("model_reasoning_effort={effort}"),
         "--approve-for-me".to_string(),
         "-".to_string(),
     ];

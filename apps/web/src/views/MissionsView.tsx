@@ -16,7 +16,7 @@ import type {
 } from '../types/api'
 import { AgentGlyph } from '../components/AgentGlyph'
 import { GlassFolderCard } from '../components/GlassFolderCard'
-import { Omnibox } from '../components/Omnibox'
+import { Omnibox, type OmniboxFocusSignal } from '../components/Omnibox'
 import { OrchestratorPanel } from '../components/OrchestratorPanel'
 
 interface MissionsViewProps {
@@ -29,6 +29,7 @@ interface MissionsViewProps {
   imageError?: string | null
   defaultSensitivity?: 'internal' | 'confidential'
   liveEvent?: LiveEvent | null
+  omniboxFocusSignal?: OmniboxFocusSignal
   onDismissImage?: () => void
   onDismissSessionBrief?: () => void
   onCreateMission: (payload: CreateMissionPayload) => Promise<void>
@@ -76,6 +77,7 @@ export function MissionsView({
   imageError = null,
   defaultSensitivity = 'internal',
   liveEvent = null,
+  omniboxFocusSignal,
   onDismissImage,
   onDismissSessionBrief,
   onCreateMission,
@@ -191,6 +193,7 @@ export function MissionsView({
         onSelectRepo={setSelectedRepo}
         defaultSensitivity={defaultSensitivity}
         liveEvent={liveEvent}
+        focusSignal={omniboxFocusSignal}
         onSubmit={onCreateMission}
       />
 

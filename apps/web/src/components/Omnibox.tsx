@@ -66,6 +66,11 @@ const FALLBACK_MODEL_PRESETS: ModelPreset[] = [
   { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', provider_id: 'gemini', model: 'gemini-4-hydrogen' },
 ]
 
+export interface OmniboxFocusSignal {
+  seq: number
+  insertSlash: boolean
+}
+
 interface OmniboxProps {
   workspaces?: WorkspaceInfo[]
   commands?: SlashCommandSpec[]
@@ -74,6 +79,7 @@ interface OmniboxProps {
   onSelectRepo?: (path: string | null) => void
   defaultSensitivity?: 'internal' | 'confidential'
   liveEvent?: LiveEvent | null
+  focusSignal?: OmniboxFocusSignal
   onSubmit: (payload: CreateMissionPayload) => Promise<void>
 }
 
@@ -115,10 +121,12 @@ export function Omnibox({
   onSelectRepo,
   defaultSensitivity = 'internal',
   liveEvent = null,
+  focusSignal,
   onSubmit,
 }: OmniboxProps) {
   const { locale, t } = useI18n()
   const inputRef = useRef<HTMLInputElement>(null)
+  const lastFocusSeqRef = useRef(0)
   const [title, setTitle] = useState('')
   const [mode, setMode] = useState<'auto_dag' | 'direct' | 'image'>('auto_dag')
   const [effort, setEffort] = useState<'fast' | 'normal' | 'deep_think'>('normal')
@@ -151,6 +159,33 @@ export function Omnibox({
       setSensitivity(defaultSensitivity)
     }
   }, [defaultSensitivity, sensitivityTouched])
+
+  useEffect(() => {
+    if (!focusSignal || focusSignal.seq === 0 || focusSignal.seq === lastFocusSeqRef.current) {
+      return
+    }
+    lastFocusSeqRef.current = focusSignal.seq
+    inputRef.current?.focus()
+    setMenuDismissed(false)
+    setActiveIndex(0)
+    if (focusSignal.insertSlash) {
+      setTitle((prev) => (prev.trim() === '' ? '/' : prev))
+    }
+  }, [focusSignal])
+
+  const handleToggleSlashMenu = () => {
+    if (showSlashMenu) {
+      setMenuDismissed(true)
+      inputRef.current?.focus()
+      return
+    }
+    if (!title.startsWith('/') || title.includes(' ')) {
+      setTitle('/')
+    }
+    setMenuDismissed(false)
+    setActiveIndex(0)
+    inputRef.current?.focus()
+  }
 
   const slashToken = title.startsWith('/') && !title.includes(' ') ? title.toLowerCase() : null
   const filteredCommands = useMemo(() => {
@@ -287,6 +322,21 @@ export function Omnibox({
             aria-label={t('omnibox.placeholder')}
             className="min-h-12 min-w-0 flex-1 bg-transparent text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none sm:text-base"
           />
+          <button
+            type="button"
+            onClick={handleToggleSlashMenu}
+            title={t('omnibox.slashButtonTooltip')}
+            aria-label={t('omnibox.slashButtonLabel')}
+            aria-expanded={showSlashMenu}
+            aria-controls="omnibox-slash-listbox"
+            className={`inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-xl border font-mono text-sm font-semibold transition-colors active:scale-95 focus-visible:outline-2 focus-visible:outline-[var(--accent-blue)] ${
+              showSlashMenu
+                ? 'border-[var(--accent-blue)] bg-[var(--accent-blue-soft)] text-[var(--accent-blue)]'
+                : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            /
+          </button>
           <button
             type="submit"
             disabled={busy || !title.trim()}

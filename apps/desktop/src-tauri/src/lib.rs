@@ -25,6 +25,7 @@ fn resolve_static_dir(app: &AppHandle) -> Option<PathBuf> {
     let mut candidates = vec![
         PathBuf::from("apps/web/dist"),
         PathBuf::from("../../web/dist"),
+        PathBuf::from("../../../apps/web/dist"),
     ];
     if let Ok(resource_dir) = app.path().resource_dir() {
         candidates.push(resource_dir.join("dist"));
@@ -46,18 +47,28 @@ fn ensure_loomd_running(app: &AppHandle) -> Result<(), Box<dyn std::error::Error
     let cfg = load_config(None)?;
 
     std::thread::spawn(move || {
-        let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
+        let rt = match tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
-        else {
-            return;
+        {
+            Ok(rt) => rt,
+            Err(err) => {
+                eprintln!("[loom-desktop] no se pudo crear runtime tokio: {err}");
+                return;
+            }
         };
         rt.block_on(async move {
-            let Ok(listener) = tokio::net::TcpListener::bind(addr).await else {
-                return;
+            let listener = match tokio::net::TcpListener::bind(addr).await {
+                Ok(listener) => listener,
+                Err(err) => {
+                    eprintln!("[loom-desktop] no se pudo abrir {addr}: {err}");
+                    return;
+                }
             };
             let router = build_router(AppState::new(cfg, false), static_dir);
-            let _ = axum::serve(listener, router).await;
+            if let Err(err) = axum::serve(listener, router).await {
+                eprintln!("[loom-desktop] servidor loomd detenido: {err}");
+            }
         });
     });
 
@@ -149,6 +160,9 @@ fn setup_windows(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
 
     let island_win = island_builder.build()?;
     let _ = island_win.show();
+    let _ = main_win.show();
+    let _ = main_win.unminimize();
+    let _ = main_win.set_focus();
     Ok(())
 }
 
@@ -197,14 +211,25 @@ fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let res = tauri::Builder::default()
         .setup(|app| {
             let handle = app.handle();
-            ensure_loomd_running(handle)?;
-            setup_windows(handle)?;
-            setup_tray(handle)?;
+            if let Err(err) = ensure_loomd_running(handle) {
+                eprintln!("[loom-desktop] error iniciando loomd: {err}");
+                return Err(err);
+            }
+            if let Err(err) = setup_windows(handle) {
+                eprintln!("[loom-desktop] error creando ventanas: {err}");
+                return Err(err);
+            }
+            if let Err(err) = setup_tray(handle) {
+                eprintln!("[loom-desktop] aviso: no se pudo iniciar el tray: {err}");
+            }
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error al iniciar Loom Desktop");
+        .run(tauri::generate_context!());
+
+    if let Err(err) = res {
+        eprintln!("[loom-desktop] error al iniciar Loom Desktop: {err}");
+    }
 }
