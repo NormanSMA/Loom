@@ -6,6 +6,8 @@ use loom_core::skills::SkillEntry;
 use loom_core::types::DoctorStatus;
 use loom_core::workspaces::{ActiveChatView, WorkspaceInfo};
 use loom_drivers::doctor::{CheckItem, DoctorReport};
+use loom_drivers::image_gen::{ImageSeriesBrief, ImageSeriesItem};
+use loom_drivers::jev::JevClassification;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -31,6 +33,49 @@ pub struct LiveEvent {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissionQuestion {
+    pub id: String,
+    pub prompt: String,
+    pub placeholder: String,
+    #[serde(default)]
+    pub answer: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanWorkerSpec {
+    pub id: String,
+    pub role: String,
+    pub provider: String,
+    pub model: String,
+    #[serde(default)]
+    pub fallback: Option<String>,
+    pub task: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlannedImageAsset {
+    pub filename: String,
+    pub relative_path: String,
+    pub brief: ImageSeriesBrief,
+    pub item: ImageSeriesItem,
+    pub prompt: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissionPlan {
+    pub summary: String,
+    pub workers: Vec<PlanWorkerSpec>,
+    #[serde(default)]
+    pub image_briefs: Vec<PlannedImageAsset>,
+    #[serde(default)]
+    pub skills: Vec<String>,
+    #[serde(default)]
+    pub unslop_instruction: Option<String>,
+    #[serde(default)]
+    pub obsidian_context: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MissionView {
     pub id: String,
     pub title: String,
@@ -45,6 +90,22 @@ pub struct MissionView {
     pub repo_root: Option<String>,
     pub gate_passed: Option<bool>,
     pub updated_at: String,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub orchestrator_model: Option<String>,
+    #[serde(default)]
+    pub worker_models: Vec<String>,
+    #[serde(default)]
+    pub skills: Vec<String>,
+    #[serde(default)]
+    pub jev: Option<JevClassification>,
+    #[serde(default)]
+    pub questionnaire: Vec<MissionQuestion>,
+    #[serde(default)]
+    pub plan: Option<MissionPlan>,
+    #[serde(default)]
+    pub execution_notes: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -325,6 +386,14 @@ pub fn demo_missions() -> Vec<MissionView> {
             repo_root: Some("C:/Proyectos/Loom".into()),
             gate_passed: Some(true),
             updated_at: now.clone(),
+            command: None,
+            orchestrator_model: None,
+            worker_models: Vec::new(),
+            skills: Vec::new(),
+            jev: None,
+            questionnaire: Vec::new(),
+            plan: None,
+            execution_notes: Vec::new(),
         },
         MissionView {
             id: "msn-ui-tokens".into(),
@@ -339,6 +408,14 @@ pub fn demo_missions() -> Vec<MissionView> {
             repo_root: Some("C:/Proyectos/ClaudeHub".into()),
             gate_passed: Some(true),
             updated_at: now.clone(),
+            command: None,
+            orchestrator_model: None,
+            worker_models: Vec::new(),
+            skills: Vec::new(),
+            jev: None,
+            questionnaire: Vec::new(),
+            plan: None,
+            execution_notes: Vec::new(),
         },
         MissionView {
             id: "msn-docs-scan".into(),
@@ -353,6 +430,14 @@ pub fn demo_missions() -> Vec<MissionView> {
             repo_root: Some("C:/Proyectos/Loom".into()),
             gate_passed: Some(true),
             updated_at: now,
+            command: None,
+            orchestrator_model: None,
+            worker_models: Vec::new(),
+            skills: Vec::new(),
+            jev: None,
+            questionnaire: Vec::new(),
+            plan: None,
+            execution_notes: Vec::new(),
         },
     ]
 }

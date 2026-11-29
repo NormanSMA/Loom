@@ -1,9 +1,11 @@
 pub mod artifacts;
 pub mod capsule;
+pub mod commands;
 pub mod config;
 pub mod db;
 pub mod exchange;
 pub mod gates;
+pub mod obsidian;
 pub mod providers;
 pub mod router;
 pub mod skills;

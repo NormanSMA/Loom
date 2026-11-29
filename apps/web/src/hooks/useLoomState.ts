@@ -4,6 +4,8 @@ import type {
   ArtifactPreview,
   CachedSnapshot,
   ClaudeHubBridge,
+  CommandsCatalog,
+  CreateMissionPayload,
   DeviceView,
   DoctorReport,
   GeneratedImageResp,
@@ -14,7 +16,10 @@ import type {
   NetworkInfo,
   PairingTicket,
   ProviderManifest,
+  ResumeBrief,
+  SaveSessionResult,
   SkillEntry,
+  SlashCommandSpec,
   TelemetrySnapshot,
   TotpSetup,
   TotpStatus,
@@ -23,6 +28,64 @@ import type {
 
 const SNAPSHOT_KEY = 'loom.offline.snapshot.v1'
 const SESSION_KEY = 'loom.session.v1'
+
+export const DEFAULT_COMMANDS_CATALOG: CommandsCatalog = {
+  commands: [
+    {
+      name: '/orquestar',
+      description: 'Orquesta DAG multiagente con Jev, cuestionario y plan aprobable',
+      hint: '<objetivo>',
+      default_mode: 'auto_dag',
+      interactive: true,
+    },
+    {
+      name: '/plan',
+      description: 'Genera cuestionario de diseño y plan DAG antes de editar',
+      hint: '<tarea>',
+      default_mode: 'auto_dag',
+      interactive: true,
+    },
+    {
+      name: '/goal',
+      description: 'Ejecución autónoma orientada a objetivo hasta verificar contrato',
+      hint: '<meta>',
+      default_mode: 'auto_dag',
+      interactive: true,
+    },
+    {
+      name: '/teamwork',
+      description: 'Coordina múltiples trabajadores en paralelo por worktrees',
+      hint: '<proyecto>',
+      default_mode: 'auto_dag',
+      interactive: true,
+    },
+    {
+      name: '/grill-me',
+      description: 'Entrevista breve de requisitos y riesgos antes de implementar',
+      hint: '<tema>',
+      default_mode: 'auto_dag',
+      interactive: true,
+    },
+    {
+      name: '/save',
+      description: 'Guarda el estado y siguiente paso de la sesión en Obsidian',
+      hint: '[nota opcional]',
+      interactive: false,
+    },
+    {
+      name: '/retomar',
+      description: 'Recupera resumen, commits recientes y siguiente paso desde Obsidian',
+      hint: '[proyecto]',
+      interactive: false,
+    },
+  ],
+  model_presets: [
+    { id: 'auto', label: 'Auto' },
+    { id: 'gpt-6.1-terra', label: 'Terra high · gpt-6.1-terra', provider_id: 'codex', model: 'gpt-6.1-terra' },
+    { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', provider_id: 'gemini', model: 'gemini-4-hydrogen' },
+  ],
+  skills: ['unslop'],
+}
 
 function detectDeviceLabel(): string {
   const ua = typeof navigator !== 'undefined' ? navigator.userAgent : ''
@@ -93,10 +156,13 @@ export function useLoomState(options: { enableAudio?: boolean } = {}) {
   })
   const [liveEvent, setLiveEvent] = useState<LiveEvent | null>(null)
   const [lastSync, setLastSync] = useState<string | null>(initial?.savedAt ?? null)
+  const [commandsCatalog, setCommandsCatalog] = useState<CommandsCatalog>(DEFAULT_COMMANDS_CATALOG)
+  const [sessionBrief, setSessionBrief] = useState<ResumeBrief | null>(null)
+  const [saveResult, setSaveResult] = useState<SaveSessionResult | null>(null)
 
   const refresh = useCallback(async () => {
     try {
-      const [h, d, p, s, m, tel, ch, dev, totp, net, ws] = await Promise.all([
+      const [h, d, p, s, m, tel, ch, dev, totp, net, ws, cmd] = await Promise.all([
         fetchJson<HealthInfo>('/api/health'),
         fetchJson<DoctorReport>('/api/doctor'),
         fetchJson<ProviderManifest[]>('/api/providers'),
@@ -108,6 +174,7 @@ export function useLoomState(options: { enableAudio?: boolean } = {}) {
         fetchJson<Partial<TotpStatus>>('/api/auth/totp/status').catch((): Partial<TotpStatus> => ({})),
         fetchJson<Partial<NetworkInfo>>('/api/network').catch((): Partial<NetworkInfo> => ({})),
         fetchJson<WorkspaceInfo[]>('/api/workspaces').catch((): WorkspaceInfo[] => []),
+        fetchJson<Partial<CommandsCatalog>>('/api/commands').catch((): Partial<CommandsCatalog> => ({})),
       ])
       const now = new Date().toISOString()
       setHealth(h)
@@ -119,6 +186,35 @@ export function useLoomState(options: { enableAudio?: boolean } = {}) {
       setClaudehub(ch)
       setDevices(dev)
       setWorkspaces(Array.isArray(ws) ? ws : [])
+      if (cmd && !Array.isArray(cmd) && Array.isArray(cmd.commands) && cmd.commands.length > 0) {
+        const normalizedCommands = cmd.commands.map((item) => {
+          const raw = item as Partial<SlashCommandSpec>
+          const name = raw.name ?? raw.trigger ?? (raw.id ? `/${raw.id}` : '')
+          return {
+            ...raw,
+            name,
+            description: raw.description ?? raw.description_es ?? raw.description_en ?? '',
+            hint: raw.hint ?? raw.usage,
+          }
+        }).filter((c) => Boolean(c.name))
+
+        const rawPresets = Array.isArray(cmd.model_presets) && cmd.model_presets.length > 0
+          ? cmd.model_presets
+          : Array.isArray(cmd.presets) && cmd.presets.length > 0
+            ? cmd.presets
+            : []
+
+        setCommandsCatalog({
+          commands: normalizedCommands.length > 0 ? normalizedCommands : DEFAULT_COMMANDS_CATALOG.commands,
+          model_presets:
+            rawPresets.length > 0
+              ? rawPresets
+              : DEFAULT_COMMANDS_CATALOG.model_presets,
+          skills: Array.isArray(cmd.skills) ? cmd.skills : DEFAULT_COMMANDS_CATALOG.skills,
+          jev_enabled: cmd.jev_enabled,
+          unslop_installed: cmd.unslop_installed,
+        })
+      }
       if (typeof net?.local_url === 'string') {
         setNetwork({
           local_url: net.local_url,
@@ -258,22 +354,116 @@ export function useLoomState(options: { enableAudio?: boolean } = {}) {
     }
   }
 
-  const createMission = async (payload: {
-    title: string
-    mode: string
-    effort: string
-    sensitivity: string
-    repo_root?: string
-  }) => {
-    const created = await fetchJson<MissionView>('/api/missions', {
+  const clearSessionBrief = useCallback(() => {
+    setSessionBrief(null)
+    setSaveResult(null)
+  }, [])
+
+  const saveObsidianSession = async (
+    payload: { repo_root?: string; note?: string; project?: string } = {},
+  ) => {
+    const res = await fetchJson<SaveSessionResult>('/api/sessions/save', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(payload),
     })
+    setSaveResult(res)
+    setSessionBrief(null)
+    notifyLoomEvent(
+      'Sesión guardada en Obsidian',
+      res.project || res.note_path || res.ficha_path || 'Obsidian',
+      'complete',
+    )
+    return res
+  }
+
+  const resumeObsidianSession = async (
+    payload: { repo_root?: string; project?: string } = {},
+  ) => {
+    const res = await fetchJson<ResumeBrief>('/api/sessions/resume', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+    setSessionBrief(res)
+    setSaveResult(null)
+    playLoomSound('stateChange')
+    return res
+  }
+
+  const submitMissionAnswers = async (id: string, answers: Record<string, string>) => {
+    const updated = await fetchJson<MissionView>(
+      `/api/missions/${encodeURIComponent(id)}/answers`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ answers }),
+      },
+    )
+    setMissions((prev) => prev.map((m) => (m.id === id ? updated : m)))
+    playLoomSound('dispatch')
+    return updated
+  }
+
+  const executeMissionPlan = async (id: string) => {
+    const updated = await fetchJson<MissionView>(
+      `/api/missions/${encodeURIComponent(id)}/execute`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ approved: true }),
+      },
+    )
+    setMissions((prev) => prev.map((m) => (m.id === id ? updated : m)))
+    notifyLoomEvent('Orquestación iniciada', updated.title, 'complete')
+    return updated
+  }
+
+  const createMission = async (payload: CreateMissionPayload) => {
+    const trimmed = payload.title.trim()
+    if (/^\/save(?:\s|$)/i.test(trimmed)) {
+      const note = trimmed.replace(/^\/save\s*/i, '').trim()
+      await saveObsidianSession({
+        ...(payload.repo_root ? { repo_root: payload.repo_root } : {}),
+        ...(note ? { note } : {}),
+      })
+      return
+    }
+    if (/^\/retomar(?:\s|$)/i.test(trimmed)) {
+      const project = trimmed.replace(/^\/retomar\s*/i, '').trim()
+      await resumeObsidianSession({
+        ...(payload.repo_root ? { repo_root: payload.repo_root } : {}),
+        ...(project ? { project } : {}),
+      })
+      return
+    }
+
+    const slashMatch = trimmed.match(/^(\/[a-z0-9-]+)(?:\s|$)/i)
+    const command = payload.command ?? slashMatch?.[1]?.toLowerCase()
+
+    const body: CreateMissionPayload = {
+      title: trimmed,
+      mode: payload.mode,
+      effort: payload.effort,
+      sensitivity: payload.sensitivity,
+      ...(payload.repo_root ? { repo_root: payload.repo_root } : {}),
+      ...(command ? { command } : {}),
+      ...(payload.orchestrator_model ? { orchestrator_model: payload.orchestrator_model } : {}),
+      ...(payload.worker_models ? { worker_models: payload.worker_models } : {}),
+      ...(payload.skills ? { skills: payload.skills } : {}),
+      ...(typeof payload.use_jev === 'boolean' ? { use_jev: payload.use_jev } : {}),
+      ...(typeof payload.interactive === 'boolean' ? { interactive: payload.interactive } : {}),
+    }
+
+    const created = await fetchJson<MissionView>('/api/missions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    })
     playLoomSound('dispatch')
     setMissions((prev) => [created, ...prev])
     if (payload.mode === 'image') {
-      await generateImage({ prompt: payload.title, mission_id: created.id })
+      await generateImage({ prompt: trimmed, mission_id: created.id })
     }
   }
 
@@ -365,8 +555,16 @@ export function useLoomState(options: { enableAudio?: boolean } = {}) {
     totpStatus,
     liveEvent,
     lastSync,
+    commandsCatalog,
+    sessionBrief,
+    saveResult,
+    clearSessionBrief,
     refresh,
     createMission,
+    submitMissionAnswers,
+    executeMissionPlan,
+    saveObsidianSession,
+    resumeObsidianSession,
     fetchMissionDiff,
     fetchMissionArtifacts,
     decideMission,

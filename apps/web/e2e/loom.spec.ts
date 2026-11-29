@@ -34,8 +34,8 @@ test.describe('Loom UI E2E', () => {
     await expect(page.getByText('Aprobada').first()).toBeVisible()
 
     // Generate image preview in Imagen mode
-    await page.getByLabel('mode').selectOption('image')
-    const input = page.getByPlaceholder('Describe una misión o pide una imagen...')
+    await page.getByLabel('mode', { exact: true }).selectOption('image')
+    const input = page.getByRole('combobox', { name: /Describe una misión/ })
     await input.fill('Diagrama vector de pruebas')
     await page.getByRole('button', { name: 'Despachar' }).click()
     await expect(page.getByAltText('Vista previa generada')).toBeVisible()
@@ -107,6 +107,38 @@ test.describe('Loom UI E2E', () => {
 
     await page.locator('button:visible', { hasText: 'Misiones' }).first().click()
     await expect(page.getByRole('heading', { name: 'Centro de misiones' })).toBeVisible()
+
+    // Slash command /orquestar flow: autocomplete, questionnaire, DAG plan approval, and /retomar
+    const omnibox = page.getByRole('combobox', { name: /Describe una misión/ })
+    await omnibox.fill('/')
+    await expect(page.getByRole('listbox')).toBeVisible()
+    await page.getByRole('option', { name: /\/orquestar/ }).click()
+    await expect(omnibox).toHaveValue('/orquestar ')
+    await omnibox.fill('/orquestar Orquestar dashboard interactivo')
+    await page.getByRole('button', { name: 'Despachar' }).click()
+
+    await expect(page.getByRole('heading', { name: 'Cuestionario de diseño' })).toBeVisible()
+    const questionnaireFits = await page.evaluate(
+      () => document.documentElement.scrollWidth <= window.innerWidth + 1,
+    )
+    expect(questionnaireFits, 'overflow on questionnaire card').toBe(true)
+
+    await page.getByRole('button', { name: 'Generar plan' }).click()
+    await expect(page.getByRole('heading', { name: 'Plan DAG y aprobación' })).toBeVisible()
+    const planFits = await page.evaluate(
+      () => document.documentElement.scrollWidth <= window.innerWidth + 1,
+    )
+    expect(planFits, 'overflow on DAG plan card').toBe(true)
+
+    await page.getByRole('button', { name: 'Aprobar y orquestar' }).click()
+
+    await omnibox.fill('/retomar Loom')
+    await page.getByRole('button', { name: 'Despachar' }).click()
+    await expect(page.getByRole('heading', { name: 'Continuidad Obsidian' })).toBeVisible()
+    const continuityFits = await page.evaluate(
+      () => document.documentElement.scrollWidth <= window.innerWidth + 1,
+    )
+    expect(continuityFits, 'overflow on continuity card').toBe(true)
 
     expect(errors).toEqual([])
   })
