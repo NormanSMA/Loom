@@ -6,6 +6,10 @@ use crate::demo::{
     ProviderMetric, TelemetryLog, TelemetrySnapshot, build_demo_png_data_uri, demo_diff,
     demo_doctor, demo_missions, demo_providers, demo_skills, demo_telemetry, demo_workspaces,
 };
+use crate::orchestrator::{
+    OrchestrationContext, assemble_mission_plan, build_questionnaire, is_unslop_installed,
+    load_obsidian_brief, run_orchestrated_plan,
+};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{StatusCode, header};
@@ -17,8 +21,10 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use chrono::Utc;
 use loom_core::capsule::{CapsuleRequest, compile_capsule};
+use loom_core::commands::{builtin_commands, parse_slash_command};
 use loom_core::config::{LoomConfig, default_providers_dir};
 use loom_core::exchange::{LoomRunRecord, append_loom_run, default_exchange_dir};
+use loom_core::obsidian::{default_vault_dir, resume_project, save_session};
 use loom_core::providers::ProviderRegistry;
 use loom_core::router::{TaskRole, read_claudehub_quota, route_task};
 use loom_core::skills::SkillIndex;
@@ -29,6 +35,7 @@ use loom_core::workspaces::{
 };
 use loom_drivers::doctor::run_doctor;
 use loom_drivers::image_gen::{ImageBackend, ImageGenRequest, generate_image};
+use loom_drivers::jev::{classify_local_heuristic, classify_task};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -105,7 +112,12 @@ pub fn build_router(state: AppState, static_dir: Option<PathBuf>) -> Router {
         .route("/api/providers", get(providers))
         .route("/api/workspaces", get(workspaces))
         .route("/api/skills", get(skills))
+        .route("/api/commands", get(list_commands))
+        .route("/api/sessions/resume", post(resume_session_route))
+        .route("/api/sessions/save", post(save_session_route))
         .route("/api/missions", get(list_missions).post(create_mission))
+        .route("/api/missions/{id}/answers", post(mission_answers))
+        .route("/api/missions/{id}/execute", post(mission_execute))
         .route("/api/missions/{id}/diff", get(mission_diff))
         .route("/api/missions/{id}/decision", post(mission_decision))
         .route("/api/missions/{id}/artifacts", get(mission_artifacts))
@@ -218,6 +230,190 @@ async fn skills(State(state): State<AppState>, Query(q): Query<SkillsQuery>) -> 
     Json(matches)
 }
 
+#[derive(Debug, Serialize)]
+struct ModelPreset {
+    id: String,
+    provider: String,
+    model: String,
+    effort: Option<String>,
+    role: String,
+    label: String,
+}
+
+async fn list_commands() -> Json<Value> {
+    let jev_enabled = std::env::var("TYPESAFE_API_KEY")
+        .ok()
+        .is_some_and(|s| !s.trim().is_empty());
+    let unslop_installed = tokio::task::spawn_blocking(is_unslop_installed)
+        .await
+        .unwrap_or(false);
+
+    let presets = vec![
+        ModelPreset {
+            id: "codex:gpt-6.1-terra:high".into(),
+            provider: "codex".into(),
+            model: "gpt-6.1-terra".into(),
+            effort: Some("high".into()),
+            role: "orchestrator".into(),
+            label: "Codex gpt-6.1-terra (high)".into(),
+        },
+        ModelPreset {
+            id: "gemini:gemini-4-hydrogen".into(),
+            provider: "gemini".into(),
+            model: "gemini-4-hydrogen".into(),
+            effort: None,
+            role: "reviewer".into(),
+            label: "Gemini 4 Hydrogen".into(),
+        },
+        ModelPreset {
+            id: "gemini:gemini-3.8-flash".into(),
+            provider: "gemini".into(),
+            model: "gemini-3.8-flash".into(),
+            effort: None,
+            role: "fast".into(),
+            label: "Gemini 3.8 Flash".into(),
+        },
+        ModelPreset {
+            id: "omniroute:norman-rapido".into(),
+            provider: "omniroute".into(),
+            model: "norman-rapido".into(),
+            effort: None,
+            role: "fallback".into(),
+            label: "OmniRoute norman-rapido".into(),
+        },
+        ModelPreset {
+            id: "opencode:free".into(),
+            provider: "opencode".into(),
+            model: "free".into(),
+            effort: None,
+            role: "fast".into(),
+            label: "OpenCode free".into(),
+        },
+    ];
+
+    Json(json!({
+        "commands": builtin_commands(),
+        "presets": presets,
+        "jev_enabled": jev_enabled,
+        "unslop_installed": unslop_installed,
+    }))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ResumeSessionReq {
+    #[serde(default)]
+    project_hint: Option<String>,
+    #[serde(default)]
+    project: Option<String>,
+    #[serde(default)]
+    repo_root: Option<String>,
+    #[serde(default)]
+    vault_path: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SaveSessionReq {
+    #[serde(default)]
+    project_hint: Option<String>,
+    #[serde(default)]
+    project: Option<String>,
+    #[serde(default)]
+    repo_root: Option<String>,
+    #[serde(default)]
+    vault_path: Option<String>,
+    #[serde(default)]
+    note: String,
+    #[serde(default)]
+    summary: Vec<String>,
+    #[serde(default)]
+    next_step: String,
+    #[serde(default)]
+    modified_files: Vec<String>,
+}
+
+fn resolve_vault_for_request(req_vault: Option<&str>, cfg_vault: Option<&PathBuf>) -> PathBuf {
+    req_vault
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| cfg_vault.cloned())
+        .unwrap_or_else(default_vault_dir)
+}
+
+async fn resume_session_route(
+    State(state): State<AppState>,
+    Json(req): Json<ResumeSessionReq>,
+) -> impl IntoResponse {
+    let vault =
+        resolve_vault_for_request(req.vault_path.as_deref(), state.config.vault_path.as_ref());
+    let hint = req.project_hint.or(req.project);
+    let repo_root = req.repo_root.map(PathBuf::from);
+
+    let res = tokio::task::spawn_blocking(move || {
+        resume_project(&vault, hint.as_deref(), repo_root.as_deref())
+    })
+    .await;
+
+    match res {
+        Ok(Ok(brief)) => (StatusCode::OK, Json(brief)).into_response(),
+        Ok(Err(err)) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn save_session_route(
+    State(state): State<AppState>,
+    Json(req): Json<SaveSessionReq>,
+) -> impl IntoResponse {
+    let vault =
+        resolve_vault_for_request(req.vault_path.as_deref(), state.config.vault_path.as_ref());
+    let hint = req.project_hint.or(req.project);
+    let repo_root = req.repo_root.map(PathBuf::from);
+    let note = req.note;
+    let summary = req.summary;
+    let next_step = req.next_step;
+    let modified_files = req.modified_files;
+
+    let res = tokio::task::spawn_blocking(move || {
+        save_session(
+            &vault,
+            hint.as_deref(),
+            repo_root.as_deref(),
+            &note,
+            &summary,
+            &next_step,
+            &modified_files,
+        )
+    })
+    .await;
+
+    match res {
+        Ok(Ok(saved)) => {
+            push_log(
+                &state.logs,
+                TelemetryLog {
+                    ts: Utc::now().to_rfc3339(),
+                    provider_id: "obsidian".into(),
+                    level: "info".into(),
+                    message: saved.message.clone(),
+                },
+            )
+            .await;
+            (StatusCode::OK, Json(saved)).into_response()
+        }
+        Ok(Err(err)) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 async fn list_missions(State(state): State<AppState>) -> Json<Vec<MissionView>> {
     Json(state.missions.read().await.clone())
 }
@@ -233,6 +429,18 @@ struct CreateMissionReq {
     sensitivity: String,
     #[serde(default)]
     repo_root: Option<String>,
+    #[serde(default)]
+    command: Option<String>,
+    #[serde(default)]
+    orchestrator_model: Option<String>,
+    #[serde(default)]
+    worker_models: Vec<String>,
+    #[serde(default)]
+    skills: Vec<String>,
+    #[serde(default)]
+    use_jev: Option<bool>,
+    #[serde(default)]
+    interactive: Option<bool>,
 }
 
 fn default_mode() -> String {
@@ -257,6 +465,23 @@ async fn create_mission(
         )
             .into_response();
     }
+
+    let parsed_cmd = req
+        .command
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|raw| {
+            if raw.starts_with('/') {
+                parse_slash_command(raw)
+            } else {
+                parse_slash_command(&format!("/{raw}"))
+            }
+        })
+        .or_else(|| parse_slash_command(title));
+
+    let is_interactive = parsed_cmd.as_ref().is_some_and(|p| p.kind.is_interactive())
+        || req.interactive == Some(true);
 
     let sensitivity: Sensitivity = serde_json::from_value(Value::String(req.sensitivity.clone()))
         .unwrap_or(Sensitivity::Internal);
@@ -287,7 +512,7 @@ async fn create_mission(
             objective: title.to_string(),
             allowed_files: Vec::new(),
             verification_cmd: None,
-            skill_names: Vec::new(),
+            skill_names: req.skills.clone(),
         });
     }
 
@@ -320,6 +545,111 @@ async fn create_mission(
         };
         let _ = append_loom_run(&state.exchange_dir, &run_record);
     }
+
+    let normalized_command = req
+        .command
+        .clone()
+        .or_else(|| parsed_cmd.as_ref().map(|p| format!("/{}", p.kind.as_id())));
+
+    if is_interactive {
+        let use_jev = req.use_jev.unwrap_or(true);
+        let jev = if use_jev {
+            if !state.demo || req.sensitivity.trim().eq_ignore_ascii_case("confidential") {
+                classify_task(title, &req.sensitivity, None).await.ok()
+            } else {
+                Some(classify_local_heuristic(title))
+            }
+        } else {
+            None
+        };
+
+        let vault_opt = state.config.vault_path.clone();
+        let hint_opt = parsed_cmd.as_ref().and_then(|p| p.project_hint.clone());
+        let repo_opt = req.repo_root.clone();
+        let obsidian = tokio::task::spawn_blocking(move || {
+            load_obsidian_brief(
+                vault_opt.as_deref(),
+                hint_opt.as_deref(),
+                repo_opt.as_deref(),
+            )
+        })
+        .await
+        .ok()
+        .flatten();
+
+        let questionnaire = build_questionnaire(title, jev.as_ref(), obsidian.as_ref());
+        let mut execution_notes = Vec::new();
+        if let Some(brief) = &obsidian {
+            execution_notes.push(format!(
+                "Obsidian: ficha {} (pendientes: {})",
+                brief.project,
+                brief.pending.len()
+            ));
+        }
+        if let Some(j) = &jev {
+            execution_notes.push(format!(
+                "Clasificacion {}: {} ({:.0}%)",
+                j.source,
+                j.choice,
+                j.confidence * 100.0
+            ));
+        }
+
+        let orchestrator_model = req
+            .orchestrator_model
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| Some("codex:gpt-6.1-terra:high".into()));
+        let worker_models = if req.worker_models.is_empty() {
+            vec!["gemini:gemini-4-hydrogen".into()]
+        } else {
+            req.worker_models
+        };
+
+        let mission = MissionView {
+            id: id.clone(),
+            title: title.to_string(),
+            mode: req.mode,
+            effort: req.effort,
+            sensitivity: req.sensitivity,
+            provider_id: routed.clone(),
+            status: "awaiting_answers".into(),
+            state: AgentActivityState::Idle,
+            worktree: format!(".loom/worktrees/{id}"),
+            repo_root: req.repo_root,
+            gate_passed: None,
+            updated_at: now.clone(),
+            command: normalized_command,
+            orchestrator_model,
+            worker_models,
+            skills: req.skills,
+            jev,
+            questionnaire,
+            plan: None,
+            execution_notes,
+        };
+
+        state.missions.write().await.insert(0, mission.clone());
+        push_log(
+            &state.logs,
+            TelemetryLog {
+                ts: now.clone(),
+                provider_id: routed.clone(),
+                level: "info".into(),
+                message: format!("Cuestionario generado para mision interactiva: {title}"),
+            },
+        )
+        .await;
+        let _ = state.events_tx.send(LiveEvent {
+            kind: "mission_created".into(),
+            state: AgentActivityState::Idle,
+            provider_id: routed,
+            target: id,
+            detail: format!("Esperando respuestas: {title}"),
+            ts: now,
+        });
+        return (StatusCode::CREATED, Json(mission)).into_response();
+    }
+
     let repo_root = req.repo_root.clone();
     let mission = MissionView {
         id: id.clone(),
@@ -334,6 +664,14 @@ async fn create_mission(
         repo_root: req.repo_root,
         gate_passed: None,
         updated_at: now.clone(),
+        command: normalized_command,
+        orchestrator_model: req.orchestrator_model,
+        worker_models: req.worker_models,
+        skills: req.skills,
+        jev: None,
+        questionnaire: Vec::new(),
+        plan: None,
+        execution_notes: Vec::new(),
     };
 
     state.missions.write().await.insert(0, mission.clone());
@@ -377,6 +715,168 @@ async fn create_mission(
     }));
 
     (StatusCode::CREATED, Json(mission)).into_response()
+}
+
+async fn mission_answers(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(payload): Json<Value>,
+) -> impl IntoResponse {
+    let answers_map: HashMap<String, String> = payload
+        .get("answers")
+        .and_then(Value::as_object)
+        .or_else(|| payload.as_object())
+        .map(|obj| {
+            obj.iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.trim().to_string())))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let unslop_available = tokio::task::spawn_blocking(is_unslop_installed)
+        .await
+        .unwrap_or(false);
+    let now = Utc::now().to_rfc3339();
+
+    let updated: Option<MissionView> = {
+        let mut guard = state.missions.write().await;
+        if let Some(m) = guard.iter_mut().find(|m| m.id == id) {
+            for q in &mut m.questionnaire {
+                if let Some(ans) = answers_map.get(&q.id) {
+                    q.answer = Some(ans.clone());
+                }
+            }
+            for (k, v) in &answers_map {
+                if !m.questionnaire.iter().any(|q| &q.id == k) {
+                    m.questionnaire.push(crate::demo::MissionQuestion {
+                        id: k.clone(),
+                        prompt: k.clone(),
+                        placeholder: String::new(),
+                        answer: Some(v.clone()),
+                    });
+                }
+            }
+            let plan = assemble_mission_plan(m, unslop_available);
+            m.skills = plan.skills.clone();
+            m.plan = Some(plan);
+            m.status = "awaiting_plan_approval".into();
+            m.state = AgentActivityState::Idle;
+            m.updated_at = now.clone();
+            Some(m.clone())
+        } else {
+            None
+        }
+    };
+
+    let Some(mission) = updated else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "mision no encontrada" })),
+        )
+            .into_response();
+    };
+
+    push_log(
+        &state.logs,
+        TelemetryLog {
+            ts: now.clone(),
+            provider_id: mission.provider_id.clone(),
+            level: "info".into(),
+            message: format!("Plan multiagente listo para aprobacion: {}", mission.title),
+        },
+    )
+    .await;
+
+    let _ = state.events_tx.send(LiveEvent {
+        kind: "mission_plan_ready".into(),
+        state: AgentActivityState::Idle,
+        provider_id: mission.provider_id.clone(),
+        target: mission.id.clone(),
+        detail: mission
+            .plan
+            .as_ref()
+            .map(|p| p.summary.clone())
+            .unwrap_or_else(|| mission.title.clone()),
+        ts: now,
+    });
+
+    (StatusCode::OK, Json(mission)).into_response()
+}
+
+async fn mission_execute(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let now = Utc::now().to_rfc3339();
+    let updated: Option<MissionView> = {
+        let mut guard = state.missions.write().await;
+        if let Some(m) = guard.iter_mut().find(|m| m.id == id) {
+            if m.status == "running" {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({ "error": "mision ya en ejecucion" })),
+                )
+                    .into_response();
+            }
+            m.status = "running".into();
+            m.state = AgentActivityState::Thinking;
+            m.updated_at = now.clone();
+            Some(m.clone())
+        } else {
+            None
+        }
+    };
+
+    let Some(mission) = updated else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "mision no encontrada" })),
+        )
+            .into_response();
+    };
+
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    state
+        .active_cancels
+        .write()
+        .await
+        .insert(id.clone(), cancel_tx);
+
+    push_log(
+        &state.logs,
+        TelemetryLog {
+            ts: now.clone(),
+            provider_id: mission.provider_id.clone(),
+            level: "info".into(),
+            message: format!("Ejecucion supervisada iniciada: {}", mission.title),
+        },
+    )
+    .await;
+
+    let _ = state.events_tx.send(LiveEvent {
+        kind: "mission_state".into(),
+        state: AgentActivityState::Thinking,
+        provider_id: mission.provider_id.clone(),
+        target: id.clone(),
+        detail: format!("Iniciando plan aprobado: {}", mission.title),
+        ts: now,
+    });
+
+    tokio::spawn(run_orchestrated_plan(OrchestrationContext {
+        missions: Arc::clone(&state.missions),
+        logs: Arc::clone(&state.logs),
+        artifacts: Arc::clone(&state.artifacts),
+        active_cancels: Arc::clone(&state.active_cancels),
+        events_tx: state.events_tx.clone(),
+        http: state.http.clone(),
+        omniroute_url: state.config.omniroute_url.clone(),
+        vault_path: state.config.vault_path.clone(),
+        demo: state.demo,
+        mission_id: id,
+        cancel_rx,
+    }));
+
+    (StatusCode::OK, Json(mission)).into_response()
 }
 
 struct MissionLifecycleArgs {
@@ -1864,7 +2364,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(art_resp.status(), StatusCode::OK);
-        let art_bytes = axum::body::to_bytes(art_resp.into_body(), 65536)
+        let art_bytes = axum::body::to_bytes(art_resp.into_body(), 524_288)
             .await
             .unwrap();
         let arts: Vec<ArtifactPreview> = serde_json::from_slice(&art_bytes).unwrap();
@@ -1993,5 +2493,248 @@ mod tests {
         assert_eq!(cancelled.status, "cancelled");
         assert_eq!(cancelled.state, AgentActivityState::Idle);
         assert!(state.active_cancels.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn lists_commands_and_presets_with_host_guard() {
+        let (app, _) = test_app();
+
+        let bad = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/commands")
+                    .header("host", "evil.example:4321")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::FORBIDDEN);
+
+        let ok = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/commands")
+                    .header("host", "127.0.0.1:4321")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(ok.into_body(), 16384).await.unwrap();
+        let val: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(val["commands"].as_array().map(Vec::len), Some(7));
+        let preset_ids: Vec<&str> = val["presets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p.get("id").and_then(Value::as_str))
+            .collect();
+        assert!(preset_ids.contains(&"codex:gpt-6.1-terra:high"));
+        assert!(preset_ids.contains(&"gemini:gemini-4-hydrogen"));
+        assert!(preset_ids.contains(&"gemini:gemini-3.8-flash"));
+        assert!(preset_ids.contains(&"omniroute:norman-rapido"));
+        assert!(preset_ids.contains(&"opencode:free"));
+    }
+
+    #[tokio::test]
+    async fn saves_and_resumes_obsidian_session_via_http() {
+        let dir = std::env::temp_dir().join(format!("loomd-obs-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = LoomConfig {
+            vault_path: Some(dir.clone()),
+            ..Default::default()
+        };
+        let state = AppState::new(cfg, true);
+        let app = build_router(state, None);
+
+        let save_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/sessions/save")
+                    .header("host", "127.0.0.1:4321")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "project_hint": "Loom",
+                            "note": "Motor slash completado",
+                            "summary": ["Endpoints /api/commands y /api/sessions"],
+                            "next_step": "Conectar flujo interactivo",
+                            "modified_files": ["crates/loomd/src/server.rs"]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(save_resp.status(), StatusCode::OK);
+        let save_bytes = axum::body::to_bytes(save_resp.into_body(), 8192)
+            .await
+            .unwrap();
+        let saved: loom_core::obsidian::SaveResult = serde_json::from_slice(&save_bytes).unwrap();
+        assert_eq!(saved.project, "Loom");
+        assert!(saved.ficha_path.is_file());
+
+        let resume_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/sessions/resume")
+                    .header("host", "127.0.0.1:4321")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "project_hint": "Loom" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resume_resp.status(), StatusCode::OK);
+        let resume_bytes = axum::body::to_bytes(resume_resp.into_body(), 16384)
+            .await
+            .unwrap();
+        let brief: loom_core::obsidian::ResumeBrief =
+            serde_json::from_slice(&resume_bytes).unwrap();
+        assert!(brief.exists);
+        assert_eq!(brief.project, "Loom");
+        assert_eq!(
+            brief.pending.first().map(String::as_str),
+            Some("Conectar flujo interactivo")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn runs_interactive_mission_answers_plan_and_execute_in_demo_mode() {
+        let (app, state) = test_app();
+        let mut events_rx = state.events_tx.subscribe();
+
+        let create_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/missions")
+                    .header("host", "127.0.0.1:4321")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "title": "Landing web editorial con dashboard UI",
+                            "command": "/orquestar",
+                            "use_jev": true,
+                            "interactive": true,
+                            "skills": ["ui-ux-pro-max"]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let created_bytes = axum::body::to_bytes(create_resp.into_body(), 16384)
+            .await
+            .unwrap();
+        let created: MissionView = serde_json::from_slice(&created_bytes).unwrap();
+        assert_eq!(created.status, "awaiting_answers");
+        assert_eq!(created.state, AgentActivityState::Idle);
+        assert_eq!(created.questionnaire.len(), 3);
+        assert!(created.jev.is_some());
+
+        let answers_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/missions/{}/answers", created.id))
+                    .header("host", "127.0.0.1:4321")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "answers": {
+                                "architecture": "Astro + Tailwind con tests Playwright",
+                                "design_tokens": "Grafito oscuro y acento azul cobalto",
+                                "visual_assets": "2 PNG editoriales en public/assets"
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(answers_resp.status(), StatusCode::OK);
+        let answers_bytes = axum::body::to_bytes(answers_resp.into_body(), 32768)
+            .await
+            .unwrap();
+        let planned: MissionView = serde_json::from_slice(&answers_bytes).unwrap();
+        assert_eq!(planned.status, "awaiting_plan_approval");
+        let plan = planned.plan.expect("plan debe estar ensamblado");
+        assert_eq!(plan.image_briefs.len(), 2);
+        assert!(
+            plan.workers
+                .iter()
+                .any(|w| w.model.contains("gpt-6.1-terra"))
+        );
+        assert!(
+            plan.workers
+                .iter()
+                .any(|w| w.model.contains("gemini-4-hydrogen"))
+        );
+        assert!(plan.unslop_instruction.is_some());
+
+        let exec_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/missions/{}/execute", created.id))
+                    .header("host", "127.0.0.1:4321")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(exec_resp.status(), StatusCode::OK);
+
+        let completed = tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                match events_rx.recv().await {
+                    Ok(ev) if ev.target == created.id && ev.kind == "mission_completed" => {
+                        return true;
+                    }
+                    Ok(_) => continue,
+                    Err(_) => return false,
+                }
+            }
+        })
+        .await
+        .expect("timeout esperando mission_completed");
+        assert!(completed);
+
+        let art_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/missions/{}/artifacts", created.id))
+                    .header("host", "127.0.0.1:4321")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(art_resp.status(), StatusCode::OK);
+        let art_bytes = axum::body::to_bytes(art_resp.into_body(), 524_288)
+            .await
+            .unwrap();
+        let arts: Vec<ArtifactPreview> = serde_json::from_slice(&art_bytes).unwrap();
+        assert_eq!(arts.len(), 2);
+        assert!(
+            arts.iter()
+                .all(|a| a.data_uri.starts_with("data:image/png;base64,"))
+        );
     }
 }

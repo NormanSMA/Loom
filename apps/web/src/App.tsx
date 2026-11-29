@@ -125,12 +125,18 @@ function LoomShell() {
             <MissionsView
               missions={loom.missions}
               workspaces={loom.workspaces}
+              commandsCatalog={loom.commandsCatalog}
+              sessionBrief={loom.sessionBrief}
+              saveResult={loom.saveResult}
               generatedImage={loom.generatedImage}
               imageError={loom.imageError}
               defaultSensitivity={profile.defaultSensitivity}
               liveEvent={loom.liveEvent}
               onDismissImage={loom.dismissGeneratedImage}
+              onDismissSessionBrief={loom.clearSessionBrief}
               onCreateMission={loom.createMission}
+              onSubmitAnswers={loom.submitMissionAnswers}
+              onExecutePlan={loom.executeMissionPlan}
               onFetchDiff={loom.fetchMissionDiff}
               onFetchArtifacts={loom.fetchMissionArtifacts}
               onDecideMission={loom.decideMission}

@@ -4,31 +4,36 @@ import { Check, ChevronDown, ChevronUp, FolderGit2, Image as ImageIcon, MessageS
 import { useI18n } from '../i18n'
 import type {
   ArtifactPreview,
+  CommandsCatalog,
+  CreateMissionPayload,
   GeneratedImageResp,
   LiveEvent,
   MissionDiff,
   MissionView,
+  ResumeBrief,
+  SaveSessionResult,
   WorkspaceInfo,
 } from '../types/api'
 import { AgentGlyph } from '../components/AgentGlyph'
 import { GlassFolderCard } from '../components/GlassFolderCard'
 import { Omnibox } from '../components/Omnibox'
+import { OrchestratorPanel } from '../components/OrchestratorPanel'
 
 interface MissionsViewProps {
   missions: MissionView[]
   workspaces?: WorkspaceInfo[]
+  commandsCatalog?: CommandsCatalog
+  sessionBrief?: ResumeBrief | null
+  saveResult?: SaveSessionResult | null
   generatedImage?: GeneratedImageResp | null
   imageError?: string | null
   defaultSensitivity?: 'internal' | 'confidential'
   liveEvent?: LiveEvent | null
   onDismissImage?: () => void
-  onCreateMission: (payload: {
-    title: string
-    mode: string
-    effort: string
-    sensitivity: string
-    repo_root?: string
-  }) => Promise<void>
+  onDismissSessionBrief?: () => void
+  onCreateMission: (payload: CreateMissionPayload) => Promise<void>
+  onSubmitAnswers?: (missionId: string, answers: Record<string, string>) => Promise<unknown>
+  onExecutePlan?: (missionId: string) => Promise<unknown>
   onFetchDiff?: (id: string) => Promise<MissionDiff>
   onFetchArtifacts?: (id: string) => Promise<ArtifactPreview[]>
   onDecideMission?: (id: string, decision: 'approve' | 'reject') => Promise<MissionView>
@@ -43,6 +48,9 @@ type StatusKey =
   | 'status.idle'
   | 'status.approved'
   | 'status.rejected'
+  | 'status.awaiting_answers'
+  | 'status.awaiting_plan_approval'
+  | 'status.running'
 
 const STATUS_KEY_MAP: Record<string, StatusKey> = {
   thinking: 'status.thinking',
@@ -53,17 +61,26 @@ const STATUS_KEY_MAP: Record<string, StatusKey> = {
   idle: 'status.idle',
   approved: 'status.approved',
   rejected: 'status.rejected',
+  awaiting_answers: 'status.awaiting_answers',
+  awaiting_plan_approval: 'status.awaiting_plan_approval',
+  running: 'status.running',
 }
 
 export function MissionsView({
   missions,
   workspaces = [],
+  commandsCatalog,
+  sessionBrief = null,
+  saveResult = null,
   generatedImage = null,
   imageError = null,
   defaultSensitivity = 'internal',
   liveEvent = null,
   onDismissImage,
+  onDismissSessionBrief,
   onCreateMission,
+  onSubmitAnswers,
+  onExecutePlan,
   onFetchDiff,
   onFetchArtifacts,
   onDecideMission,
@@ -168,11 +185,22 @@ export function MissionsView({
 
       <Omnibox
         workspaces={workspaces}
+        commands={commandsCatalog?.commands}
+        modelPresets={commandsCatalog?.model_presets}
         selectedRepo={selectedRepo}
         onSelectRepo={setSelectedRepo}
         defaultSensitivity={defaultSensitivity}
         liveEvent={liveEvent}
         onSubmit={onCreateMission}
+      />
+
+      <OrchestratorPanel
+        missions={missions}
+        sessionBrief={sessionBrief}
+        saveResult={saveResult}
+        onDismissSessionBrief={onDismissSessionBrief}
+        onSubmitAnswers={onSubmitAnswers}
+        onExecutePlan={onExecutePlan}
       />
 
       {(generatedImage || imageError) && (
@@ -219,7 +247,18 @@ export function MissionsView({
             const isOpen = Boolean(expanded[m.id])
             const diff = diffs[m.id]
             const arts = artifactsByMission[m.id] ?? []
-            const decided = m.status === 'approved' || m.status === 'rejected'
+            const showExplicitStatus =
+              m.status === 'approved' ||
+              m.status === 'rejected' ||
+              m.status === 'awaiting_answers' ||
+              m.status === 'awaiting_plan_approval'
+            const subtitleParts = [
+              m.command,
+              m.orchestrator_model,
+              m.worktree,
+              m.mode,
+              m.effort,
+            ].filter(Boolean)
 
             return (
               <motion.article
@@ -239,7 +278,7 @@ export function MissionsView({
                         {m.title}
                       </h2>
                       <p className="mt-1 truncate font-mono text-xs text-[var(--text-muted)]">
-                        {m.worktree} · {m.mode} · {m.effort}
+                        {subtitleParts.join(' · ')}
                       </p>
                     </div>
                   </div>
@@ -254,11 +293,13 @@ export function MissionsView({
                           ? 'text-[var(--accent-green)]'
                           : m.status === 'rejected'
                             ? 'text-[var(--accent-red)]'
-                            : 'text-[var(--text-secondary)]'
+                            : m.status === 'awaiting_answers' || m.status === 'awaiting_plan_approval'
+                              ? 'text-[var(--accent-amber)]'
+                              : 'text-[var(--text-secondary)]'
                       }`}
                     >
                       {(() => {
-                        const raw = decided ? m.status : m.state
+                        const raw = showExplicitStatus ? m.status : m.state
                         const key = STATUS_KEY_MAP[raw]
                         return key ? t(key) : raw
                       })()}
@@ -280,6 +321,24 @@ export function MissionsView({
                     )}
                   </div>
                 </div>
+
+                {m.execution_notes && m.execution_notes.length > 0 && (
+                  <div className="loom-elevated space-y-1 rounded-xl p-2.5">
+                    <p className="text-[11px] font-medium text-[var(--text-secondary)]">
+                      {t('missions.executionNotes')}
+                    </p>
+                    <ul className="space-y-0.5">
+                      {m.execution_notes.map((note, noteIdx) => (
+                        <li
+                          key={`${m.id}-note-${noteIdx}`}
+                          className="break-words font-mono text-[11px] text-[var(--text-muted)]"
+                        >
+                          {note}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
 
                 {isOpen && (
                   <div className="min-w-0 space-y-3 border-t border-[var(--border-subtle)] pt-3">

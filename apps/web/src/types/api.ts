@@ -24,6 +24,137 @@ export interface LiveEvent {
   ts: string
 }
 
+export interface JevClassification {
+  choice: string
+  confidence: number
+  rationale?: string
+  suggested_workers?: number
+}
+
+export interface MissionQuestion {
+  id: string
+  prompt: string
+  options?: string[]
+  placeholder?: string
+  recommended?: string | null
+  allow_custom?: boolean
+  answer?: string | null
+}
+
+export interface PlannedWorker {
+  id?: string
+  role: string
+  provider_id?: string
+  provider?: string
+  model: string
+  fallback?: string | null
+  task?: string
+  depends_on?: string[]
+}
+
+export interface PlannedImage {
+  id?: string
+  name?: string
+  filename?: string
+  relative_path?: string
+  prompt: string
+  target_step?: string
+  mime_type?: string
+}
+
+export interface MissionPlan {
+  summary: string
+  quota_note?: string | null
+  workers: PlannedWorker[]
+  images?: PlannedImage[]
+  image_briefs?: PlannedImage[]
+  skills?: string[]
+  unslop_instruction?: string | null
+  obsidian_context?: string | null
+  steps?: string[]
+}
+
+export interface SlashCommandSpec {
+  name: string
+  description: string
+  hint?: string
+  default_mode?: string
+  interactive?: boolean
+  requires_repo?: boolean
+  category?: string
+  id?: string
+  trigger?: string
+  label_es?: string
+  label_en?: string
+  description_es?: string
+  description_en?: string
+  usage?: string
+}
+
+export interface ModelPreset {
+  id: string
+  label: string
+  provider_id?: string
+  provider?: string
+  model?: string
+  effort?: string
+  role?: string
+}
+
+export interface CommandsCatalog {
+  commands: SlashCommandSpec[]
+  model_presets?: ModelPreset[]
+  presets?: ModelPreset[]
+  skills?: string[]
+  jev_enabled?: boolean
+  unslop_installed?: boolean
+}
+
+export interface ResumeBrief {
+  project: string
+  stack?: string | string[]
+  last_done?: string | string[]
+  recent_commits?: string[]
+  git_log?: string[]
+  next_step?: string
+  pending?: string[]
+  hot_excerpt?: string
+  note_path?: string | null
+  ficha_path?: string | null
+  updated_at?: string
+}
+
+export interface SaveSessionResult {
+  saved?: boolean
+  project: string
+  stack?: string | string[]
+  last_done?: string | string[]
+  recent_commits?: string[]
+  git_log?: string[]
+  next_step?: string
+  pending?: string[]
+  note_path?: string
+  ficha_path?: string
+  hot_path?: string
+  message?: string
+  updated_at?: string
+  saved_at?: string
+}
+
+export interface CreateMissionPayload {
+  title: string
+  mode: string
+  effort: string
+  sensitivity: string
+  repo_root?: string
+  command?: string
+  orchestrator_model?: string
+  worker_models?: string[]
+  skills?: string[]
+  use_jev?: boolean
+  interactive?: boolean
+}
+
 export interface MissionView {
   id: string
   title: string
@@ -37,6 +168,14 @@ export interface MissionView {
   repo_root?: string | null
   gate_passed: boolean | null
   updated_at: string
+  command?: string | null
+  orchestrator_model?: string | null
+  worker_models?: string[]
+  skills?: string[]
+  jev?: JevClassification | null
+  questionnaire?: MissionQuestion[]
+  plan?: MissionPlan | null
+  execution_notes?: string[]
 }
 
 export interface ActiveChatView {

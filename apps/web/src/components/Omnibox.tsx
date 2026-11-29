@@ -1,21 +1,80 @@
-import { useEffect, useState, type FormEvent } from 'react'
-import { ArrowUp, ChevronDown, FolderGit2, Lock, Sparkles } from 'lucide-react'
+import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
+import { ArrowUp, ChevronDown, Cpu, FolderGit2, Lock, Sparkles, Terminal, Wand2 } from 'lucide-react'
 import { useI18n, type LocaleCode } from '../i18n'
-import type { AgentActivityState, LiveEvent, WorkspaceInfo } from '../types/api'
+import type {
+  AgentActivityState,
+  CreateMissionPayload,
+  LiveEvent,
+  ModelPreset,
+  SlashCommandSpec,
+  WorkspaceInfo,
+} from '../types/api'
+
+const FALLBACK_COMMANDS: SlashCommandSpec[] = [
+  {
+    name: '/orquestar',
+    description: 'Orquesta DAG multiagente con Jev, cuestionario y plan aprobable',
+    hint: '<objetivo>',
+    default_mode: 'auto_dag',
+    interactive: true,
+  },
+  {
+    name: '/plan',
+    description: 'Genera cuestionario de diseño y plan DAG antes de editar',
+    hint: '<tarea>',
+    default_mode: 'auto_dag',
+    interactive: true,
+  },
+  {
+    name: '/goal',
+    description: 'Ejecución autónoma orientada a objetivo hasta verificar contrato',
+    hint: '<meta>',
+    default_mode: 'auto_dag',
+    interactive: true,
+  },
+  {
+    name: '/teamwork',
+    description: 'Coordina múltiples trabajadores en paralelo por worktrees',
+    hint: '<proyecto>',
+    default_mode: 'auto_dag',
+    interactive: true,
+  },
+  {
+    name: '/grill-me',
+    description: 'Entrevista breve de requisitos y riesgos antes de implementar',
+    hint: '<tema>',
+    default_mode: 'auto_dag',
+    interactive: true,
+  },
+  {
+    name: '/save',
+    description: 'Guarda el estado y siguiente paso de la sesión en Obsidian',
+    hint: '[nota opcional]',
+    interactive: false,
+  },
+  {
+    name: '/retomar',
+    description: 'Recupera resumen, commits recientes y siguiente paso desde Obsidian',
+    hint: '[proyecto]',
+    interactive: false,
+  },
+]
+
+const FALLBACK_MODEL_PRESETS: ModelPreset[] = [
+  { id: 'auto', label: 'Auto' },
+  { id: 'gpt-6.1-terra', label: 'Terra high · gpt-6.1-terra', provider_id: 'codex', model: 'gpt-6.1-terra' },
+  { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', provider_id: 'gemini', model: 'gemini-4-hydrogen' },
+]
 
 interface OmniboxProps {
   workspaces?: WorkspaceInfo[]
+  commands?: SlashCommandSpec[]
+  modelPresets?: ModelPreset[]
   selectedRepo?: string | null
   onSelectRepo?: (path: string | null) => void
   defaultSensitivity?: 'internal' | 'confidential'
   liveEvent?: LiveEvent | null
-  onSubmit: (payload: {
-    title: string
-    mode: string
-    effort: string
-    sensitivity: string
-    repo_root?: string
-  }) => Promise<void>
+  onSubmit: (payload: CreateMissionPayload) => Promise<void>
 }
 
 const STATE_STRIP_LABELS: Record<LocaleCode, Record<Exclude<AgentActivityState, 'idle'>, string>> = {
@@ -50,6 +109,8 @@ const DISPATCH_HINT: Record<LocaleCode, string> = {
 
 export function Omnibox({
   workspaces = [],
+  commands,
+  modelPresets,
   selectedRepo = null,
   onSelectRepo,
   defaultSensitivity = 'internal',
@@ -57,18 +118,53 @@ export function Omnibox({
   onSubmit,
 }: OmniboxProps) {
   const { locale, t } = useI18n()
+  const inputRef = useRef<HTMLInputElement>(null)
   const [title, setTitle] = useState('')
   const [mode, setMode] = useState<'auto_dag' | 'direct' | 'image'>('auto_dag')
   const [effort, setEffort] = useState<'fast' | 'normal' | 'deep_think'>('normal')
+  const [orchestratorModel, setOrchestratorModel] = useState<string>('auto')
+  const [useJev, setUseJev] = useState<boolean>(true)
+  const [useUnslop, setUseUnslop] = useState<boolean>(false)
   const [sensitivity, setSensitivity] = useState<'internal' | 'confidential'>(defaultSensitivity)
   const [sensitivityTouched, setSensitivityTouched] = useState(false)
   const [busy, setBusy] = useState(false)
+  const [menuDismissed, setMenuDismissed] = useState(false)
+  const [activeIndex, setActiveIndex] = useState(0)
+
+  const commandList = commands && commands.length > 0 ? commands : FALLBACK_COMMANDS
+  const presetList = useMemo(() => {
+    const merged = [...FALLBACK_MODEL_PRESETS, ...(modelPresets ?? [])]
+    const seen = new Set<string>()
+    const result: ModelPreset[] = []
+    for (const item of merged) {
+      const dedupKey = item.model ?? item.id
+      if (!seen.has(dedupKey)) {
+        seen.add(dedupKey)
+        result.push(item)
+      }
+    }
+    return result
+  }, [modelPresets])
 
   useEffect(() => {
     if (!sensitivityTouched) {
       setSensitivity(defaultSensitivity)
     }
   }, [defaultSensitivity, sensitivityTouched])
+
+  const slashToken = title.startsWith('/') && !title.includes(' ') ? title.toLowerCase() : null
+  const filteredCommands = useMemo(() => {
+    if (!slashToken) return []
+    return commandList.filter(
+      (cmd) =>
+        cmd.name.toLowerCase().startsWith(slashToken) ||
+        cmd.name.toLowerCase().includes(slashToken.slice(1)),
+    )
+  }, [commandList, slashToken])
+
+  const showSlashMenu = Boolean(slashToken && !menuDismissed && filteredCommands.length > 0)
+  const clampedIndex = filteredCommands.length > 0 ? Math.min(activeIndex, filteredCommands.length - 1) : 0
+  const activeCommand = showSlashMenu ? filteredCommands[clampedIndex] : undefined
 
   const showStatusStrip = Boolean((liveEvent && liveEvent.state !== 'idle') || busy)
   const activeState: Exclude<AgentActivityState, 'idle'> =
@@ -79,10 +175,53 @@ export function Omnibox({
       ? [liveEvent.provider_id, liveEvent.target].filter(Boolean).join(' · ')
       : DISPATCH_HINT[locale]
 
+  const selectCommand = (cmd: SlashCommandSpec) => {
+    setTitle(`${cmd.name} `)
+    setMenuDismissed(true)
+    setActiveIndex(0)
+    if (cmd.default_mode === 'auto_dag' || cmd.default_mode === 'direct' || cmd.default_mode === 'image') {
+      setMode(cmd.default_mode)
+    }
+    inputRef.current?.focus()
+  }
+
+  const handleInputKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (!showSlashMenu) return
+    if (e.key === 'ArrowDown') {
+      e.preventDefault()
+      setActiveIndex((prev) => (prev + 1) % filteredCommands.length)
+      return
+    }
+    if (e.key === 'ArrowUp') {
+      e.preventDefault()
+      setActiveIndex((prev) => (prev - 1 + filteredCommands.length) % filteredCommands.length)
+      return
+    }
+    if ((e.key === 'Enter' || e.key === 'Tab') && activeCommand) {
+      e.preventDefault()
+      selectCommand(activeCommand)
+      return
+    }
+    if (e.key === 'Escape') {
+      e.preventDefault()
+      setMenuDismissed(true)
+    }
+  }
+
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault()
     const clean = title.trim()
     if (!clean || busy) return
+    const slashMatch = clean.match(/^(\/[a-z0-9-]+)(?:\s|$)/i)
+    const detectedCommand = slashMatch?.[1]?.toLowerCase()
+    const matchedSpec = detectedCommand
+      ? commandList.find((c) => c.name.toLowerCase() === detectedCommand)
+      : undefined
+    const workerModels =
+      orchestratorModel === 'auto'
+        ? ['gpt-6.1-terra', 'gemini-4-hydrogen']
+        : [orchestratorModel]
+
     setBusy(true)
     try {
       await onSubmit({
@@ -91,8 +230,16 @@ export function Omnibox({
         effort,
         sensitivity,
         ...(selectedRepo ? { repo_root: selectedRepo } : {}),
+        ...(detectedCommand ? { command: detectedCommand } : {}),
+        orchestrator_model: orchestratorModel,
+        worker_models: workerModels,
+        skills: useUnslop ? ['unslop'] : [],
+        use_jev: useJev,
+        interactive: Boolean(matchedSpec?.interactive),
       })
       setTitle('')
+      setMenuDismissed(false)
+      setActiveIndex(0)
       setSensitivityTouched(false)
       setSensitivity(defaultSensitivity)
     } finally {
@@ -101,7 +248,7 @@ export function Omnibox({
   }
 
   return (
-    <form onSubmit={handleSubmit} className="omnibox-glow omnibox-aura rounded-2xl">
+    <form onSubmit={handleSubmit} className="omnibox-glow omnibox-aura relative rounded-2xl">
       {showStatusStrip && (
         <div
           role="status"
@@ -118,13 +265,24 @@ export function Omnibox({
         </div>
       )}
 
-      <div className="loom-elevated relative z-10 rounded-2xl p-3 sm:p-4">
+      <div className="loom-elevated relative z-20 rounded-2xl p-3 sm:p-4">
         <div className="flex items-center gap-2.5">
           <Sparkles className="h-4 w-4 shrink-0 text-[var(--accent-blue)]" aria-hidden="true" />
           <input
+            ref={inputRef}
             type="text"
+            role="combobox"
+            aria-expanded={showSlashMenu}
+            aria-controls="omnibox-slash-listbox"
+            aria-autocomplete="list"
+            aria-activedescendant={activeCommand ? `slash-opt-${activeCommand.name}` : undefined}
             value={title}
-            onChange={(e) => setTitle(e.target.value)}
+            onChange={(e) => {
+              setTitle(e.target.value)
+              setMenuDismissed(false)
+              setActiveIndex(0)
+            }}
+            onKeyDown={handleInputKeyDown}
             placeholder={t('omnibox.placeholder')}
             aria-label={t('omnibox.placeholder')}
             className="min-h-12 min-w-0 flex-1 bg-transparent text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none sm:text-base"
@@ -139,13 +297,67 @@ export function Omnibox({
           </button>
         </div>
 
+        {showSlashMenu && (
+          <div
+            id="omnibox-slash-listbox"
+            role="listbox"
+            aria-label={t('omnibox.commandsLabel')}
+            className="loom-elevated mt-2 max-h-72 space-y-1 overflow-y-auto rounded-xl p-1.5 shadow-lg"
+          >
+            {filteredCommands.map((cmd, idx) => {
+              const isSelected = idx === clampedIndex
+              return (
+                <button
+                  key={cmd.name}
+                  id={`slash-opt-${cmd.name}`}
+                  type="button"
+                  role="option"
+                  tabIndex={-1}
+                  aria-selected={isSelected}
+                  onMouseEnter={() => setActiveIndex(idx)}
+                  onClick={() => selectCommand(cmd)}
+                  className={`flex min-h-11 w-full items-center justify-between gap-3 rounded-lg px-3 py-2 text-left transition-colors ${
+                    isSelected
+                      ? 'bg-[var(--accent-blue-soft)] text-[var(--text-primary)]'
+                      : 'text-[var(--text-secondary)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <Terminal
+                      className={`h-3.5 w-3.5 shrink-0 ${
+                        isSelected ? 'text-[var(--accent-blue)]' : 'text-[var(--text-muted)]'
+                      }`}
+                      aria-hidden="true"
+                    />
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono text-xs font-semibold text-[var(--text-primary)]">
+                          {cmd.name}
+                        </span>
+                        {cmd.hint && (
+                          <span className="truncate font-mono text-[11px] text-[var(--text-muted)]">
+                            {cmd.hint}
+                          </span>
+                        )}
+                      </div>
+                      <p className="truncate text-xs text-[var(--text-secondary)]">
+                        {locale === 'en' && cmd.description_en ? cmd.description_en : cmd.description}
+                      </p>
+                    </div>
+                  </div>
+                </button>
+              )
+            })}
+          </div>
+        )}
+
         <div className="mt-2.5 flex flex-wrap items-center gap-2 border-t border-[var(--border-subtle)] pt-2.5">
-          <div className="relative">
+          <div className="relative max-w-full">
             <select
               aria-label="mode"
               value={mode}
               onChange={(e) => setMode(e.target.value as 'auto_dag' | 'direct' | 'image')}
-              className="loom-card min-h-11 appearance-none rounded-xl pr-7 pl-3 text-xs text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)] focus-visible:outline-2 focus-visible:outline-[var(--accent-blue)]"
+              className="loom-card min-h-11 max-w-full appearance-none rounded-xl pr-7 pl-3 text-xs text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)] focus-visible:outline-2 focus-visible:outline-[var(--accent-blue)]"
             >
               <option value="auto_dag">{t('omnibox.mode.auto_dag')}</option>
               <option value="direct">{t('omnibox.mode.direct')}</option>
@@ -157,16 +369,35 @@ export function Omnibox({
             />
           </div>
 
-          <div className="relative">
+          <div className="relative max-w-full">
             <select
               aria-label="effort"
               value={effort}
               onChange={(e) => setEffort(e.target.value as 'fast' | 'normal' | 'deep_think')}
-              className="loom-card min-h-11 appearance-none rounded-xl pr-7 pl-3 text-xs text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)] focus-visible:outline-2 focus-visible:outline-[var(--accent-blue)]"
+              className="loom-card min-h-11 max-w-full appearance-none rounded-xl pr-7 pl-3 text-xs text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)] focus-visible:outline-2 focus-visible:outline-[var(--accent-blue)]"
             >
               <option value="fast">{t('omnibox.effort.fast')}</option>
               <option value="normal">{t('omnibox.effort.normal')}</option>
               <option value="deep_think">{t('omnibox.effort.deep_think')}</option>
+            </select>
+            <ChevronDown
+              className="pointer-events-none absolute top-1/2 right-2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]"
+              aria-hidden="true"
+            />
+          </div>
+
+          <div className="relative max-w-full">
+            <select
+              aria-label={t('omnibox.orchestratorModel')}
+              value={orchestratorModel}
+              onChange={(e) => setOrchestratorModel(e.target.value)}
+              className="loom-card min-h-11 max-w-full appearance-none truncate rounded-xl pr-7 pl-3 text-xs text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)] focus-visible:outline-2 focus-visible:outline-[var(--accent-blue)]"
+            >
+              {presetList.map((preset) => (
+                <option key={preset.id} value={preset.id}>
+                  {preset.id === 'auto' ? t('omnibox.model.auto') : preset.label}
+                </option>
+              ))}
             </select>
             <ChevronDown
               className="pointer-events-none absolute top-1/2 right-2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]"
@@ -199,6 +430,34 @@ export function Omnibox({
               />
             </div>
           )}
+
+          <button
+            type="button"
+            aria-pressed={useJev}
+            onClick={() => setUseJev((prev) => !prev)}
+            className={`inline-flex min-h-11 items-center gap-1.5 rounded-xl border px-3 text-xs transition-colors active:scale-95 focus-visible:outline-2 focus-visible:outline-[var(--accent-blue)] ${
+              useJev
+                ? 'border-[var(--accent-blue)] bg-[var(--accent-blue-soft)] text-[var(--accent-blue)]'
+                : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            <Cpu className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            {t('omnibox.jevLabel')}
+          </button>
+
+          <button
+            type="button"
+            aria-pressed={useUnslop}
+            onClick={() => setUseUnslop((prev) => !prev)}
+            className={`inline-flex min-h-11 items-center gap-1.5 rounded-xl border px-3 text-xs transition-colors active:scale-95 focus-visible:outline-2 focus-visible:outline-[var(--accent-blue)] ${
+              useUnslop
+                ? 'border-[var(--accent-green)] bg-[var(--accent-green-soft)] text-[var(--accent-green)]'
+                : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            <Wand2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            {t('omnibox.unslopLabel')}
+          </button>
 
           <button
             type="button"
