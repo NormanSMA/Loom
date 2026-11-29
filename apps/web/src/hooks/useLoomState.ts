@@ -1,10 +1,13 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { pushLoomToast } from '../components/ToastHost'
 import { notifyLoomEvent, playLoomSound } from '../lib/sound'
 import type {
   ArtifactPreview,
   CachedSnapshot,
   ClaudeHubBridge,
   CommandsCatalog,
+  CompileCapsulePayload,
+  ContextCapsule,
   CreateMissionPayload,
   DeviceView,
   DoctorReport,
@@ -17,6 +20,8 @@ import type {
   PairingTicket,
   ProviderManifest,
   ResumeBrief,
+  RoutePreviewPayload,
+  RoutePreviewResponse,
   SaveSessionResult,
   SkillEntry,
   SlashCommandSpec,
@@ -130,6 +135,115 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
   return (await resp.json()) as T
 }
 
+export function buildDemoContextCapsule(payload: CompileCapsulePayload): ContextCapsule {
+  const rawName =
+    payload.project_slug?.trim() ||
+    payload.repo_root?.replace(/\\/g, '/').split('/').filter(Boolean).pop() ||
+    'Loom'
+  const slug = rawName.toLowerCase().replace(/[^a-z0-9-_]+/g, '-') || 'loom'
+  const objective = payload.objective.trim() || 'Inspeccionar arquitectura y tokens'
+  const allowedFiles = (payload.allowed_files ?? []).map((f) => f.trim()).filter(Boolean)
+  const designTokens = [
+    '--bg-canvas: #0a0a0a',
+    '--bg-surface: #121212',
+    '--bg-elevated: #1a1a1a',
+    '--accent-blue: #3b82f6',
+    '--accent-green: #22c55e',
+    '--accent-amber: #f59e0b',
+    '--accent-red: #ef4444',
+  ]
+  const contractPath = `wiki/ia/contrato-agentes.md`
+  const statusPath = `wiki/projects/${slug}/status.md`
+  const decisionsPath = `wiki/projects/${slug}/decisions.md`
+
+  const renderedPrompt = [
+    `[CAPSULE · ${rawName}]`,
+    `Objetivo: ${objective}`,
+    `Memoria: ${statusPath} | ${decisionsPath}`,
+    `Contrato: ${contractPath}`,
+    `Tokens: ${designTokens.slice(0, 4).join(', ')}`,
+    allowedFiles.length > 0 ? `Frontera: ${allowedFiles.join(', ')}` : 'Frontera: auto',
+  ].join('\n')
+
+  return {
+    project_name: rawName,
+    memory_mode: 'obsidian-wiki + repo-tokens (demo)',
+    contract_path: contractPath,
+    status_path: statusPath,
+    decisions_path: decisionsPath,
+    design_tokens: designTokens,
+    allowed_files: allowedFiles,
+    rendered_prompt: renderedPrompt,
+  }
+}
+
+export function buildDemoRoutePreview(
+  payload: RoutePreviewPayload,
+  claudehub: ClaudeHubBridge | null,
+): RoutePreviewResponse {
+  const isConfidential = payload.sensitivity === 'confidential'
+  const blockedFree = isConfidential
+    ? ['opencode-free', 'omniroute-free', 'ollama-cloud-free']
+    : []
+  const highQuotaPressure = (claudehub?.today_fresh ?? 0) >= 80 || (claudehub?.level ?? 0) >= 4
+
+  let providerId = 'codex'
+  let fallbackChain = ['claude', 'gemini']
+  let reason = 'Enrutamiento balanceado para implementación estándar.'
+
+  if (payload.role === 'long_context') {
+    providerId = 'gemini'
+    fallbackChain = isConfidential ? ['claude', 'codex'] : ['claude', 'omniroute']
+    reason = 'Ventana extendida de contexto asignada a Gemini.'
+  } else if (payload.role === 'image_gen') {
+    providerId = 'gemini'
+    fallbackChain = ['codex']
+    reason = 'Generación visual multimodal priorizada en Gemini.'
+  } else if (payload.role === 'fast_free') {
+    if (isConfidential) {
+      providerId = 'ollama'
+      fallbackChain = ['codex', 'claude']
+      reason = 'PrivacyGate bloqueó proveedores gratuitos en modo confidential; redirigido a modelo local.'
+    } else {
+      providerId = 'omniroute'
+      fallbackChain = ['opencode', 'gemini']
+      reason = 'Sensibilidad no confidencial permite tier rápido gratuito.'
+    }
+  } else if (payload.role === 'architect' || payload.role === 'reviewer') {
+    if (highQuotaPressure) {
+      providerId = 'codex'
+      fallbackChain = ['gemini', 'claude']
+      reason = 'Cuota ClaudeHub elevada; Codex asume arquitectura/revisión.'
+    } else {
+      providerId = 'claude'
+      fallbackChain = ['codex', 'gemini']
+      reason = 'Rol estratégico asignado a Claude con respaldo Codex.'
+    }
+  } else if (payload.role === 'explorer') {
+    providerId = 'gemini'
+    fallbackChain = ['codex', 'claude']
+    reason = 'Exploración de repositorio optimizada en Gemini.'
+  }
+
+  if (isConfidential && payload.role !== 'fast_free') {
+    reason = `${reason} PrivacyGate activo: proveedores free/anonymous bloqueados.`
+  }
+
+  return {
+    provider_id: providerId,
+    reason,
+    fallback_chain: fallbackChain,
+    sensitivity: payload.sensitivity,
+    blocked_free_providers: blockedFree,
+    quota: {
+      claudehub_connected: claudehub?.connected ?? false,
+      level: claudehub?.level ?? 2,
+      level_label: claudehub?.level_label ?? 'Moderada',
+      today_fresh: claudehub?.today_fresh ?? 24,
+    },
+  }
+}
+
 export function useLoomState(options: { enableAudio?: boolean } = {}) {
   const enableAudio = options.enableAudio ?? true
   const initial = loadCached()
@@ -159,6 +273,8 @@ export function useLoomState(options: { enableAudio?: boolean } = {}) {
   const [commandsCatalog, setCommandsCatalog] = useState<CommandsCatalog>(DEFAULT_COMMANDS_CATALOG)
   const [sessionBrief, setSessionBrief] = useState<ResumeBrief | null>(null)
   const [saveResult, setSaveResult] = useState<SaveSessionResult | null>(null)
+  const missionStatusesRef = useRef<Map<string, string>>(new Map())
+  const missionsHydratedRef = useRef(false)
 
   const refresh = useCallback(async () => {
     try {
@@ -181,6 +297,40 @@ export function useLoomState(options: { enableAudio?: boolean } = {}) {
       setDoctor(d)
       setProviders(p)
       setSkills(s)
+      if (Array.isArray(m)) {
+        if (missionsHydratedRef.current) {
+          for (const mission of m) {
+            const prevStatus = missionStatusesRef.current.get(mission.id)
+            if (prevStatus && prevStatus !== mission.status) {
+              if (mission.status === 'completed') {
+                pushLoomToast({
+                  tone: 'success',
+                  titleKey: 'toast.missionCompleted',
+                  detail: mission.title,
+                })
+                if (enableAudio) {
+                  playLoomSound('complete')
+                }
+              } else if (mission.status === 'cancelled') {
+                pushLoomToast({
+                  tone: 'warning',
+                  titleKey: 'toast.missionCancelled',
+                  detail: mission.title,
+                })
+                if (enableAudio) {
+                  playLoomSound('alert')
+                }
+              }
+            }
+          }
+        }
+        const nextMap = new Map<string, string>()
+        for (const mission of m) {
+          nextMap.set(mission.id, mission.status)
+        }
+        missionStatusesRef.current = nextMap
+        missionsHydratedRef.current = true
+      }
       setMissions(m)
       setTelemetry(tel)
       setClaudehub(ch)
@@ -236,7 +386,7 @@ export function useLoomState(options: { enableAudio?: boolean } = {}) {
     } catch {
       setOnline(false)
     }
-  }, [])
+  }, [enableAudio])
 
   useEffect(() => {
     void refresh()
@@ -300,28 +450,40 @@ export function useLoomState(options: { enableAudio?: boolean } = {}) {
           ) {
             setLiveEvent(parsed)
           }
-          if (enableAudio) {
-            if (parsed.kind === 'mission_completed') {
+          if (parsed.kind === 'mission_completed') {
+            pushLoomToast({
+              tone: 'success',
+              titleKey: 'toast.missionCompleted',
+              detail: parsed.target || parsed.detail || 'Loom',
+            })
+            if (enableAudio) {
               notifyLoomEvent(
                 'Misión completada',
                 parsed.target ?? parsed.detail ?? 'Loom',
                 'complete',
               )
-            } else if (parsed.kind === 'mission_cancelled') {
+            }
+          } else if (parsed.kind === 'mission_cancelled') {
+            pushLoomToast({
+              tone: 'warning',
+              titleKey: 'toast.missionCancelled',
+              detail: parsed.target || parsed.detail || 'Loom',
+            })
+            if (enableAudio) {
               playLoomSound('alert')
-            } else {
-              const nextState: string = parsed.state ?? ''
-              if (
-                nextState &&
-                nextState !== prevLiveState &&
-                (nextState === 'reading' ||
-                  nextState === 'thinking' ||
-                  nextState === 'analysing' ||
-                  nextState === 'debugging')
-              ) {
-                prevLiveState = nextState
-                playLoomSound('stateChange')
-              }
+            }
+          } else if (enableAudio) {
+            const nextState: string = parsed.state ?? ''
+            if (
+              nextState &&
+              nextState !== prevLiveState &&
+              (nextState === 'reading' ||
+                nextState === 'thinking' ||
+                nextState === 'analysing' ||
+                nextState === 'debugging')
+            ) {
+              prevLiveState = nextState
+              playLoomSound('stateChange')
             }
           }
         } catch {
@@ -369,6 +531,11 @@ export function useLoomState(options: { enableAudio?: boolean } = {}) {
     })
     setSaveResult(res)
     setSessionBrief(null)
+    pushLoomToast({
+      tone: 'success',
+      titleKey: 'toast.obsidianSaved',
+      detail: res.project || res.note_path || res.ficha_path || 'Obsidian',
+    })
     notifyLoomEvent(
       'Sesión guardada en Obsidian',
       res.project || res.note_path || res.ficha_path || 'Obsidian',
@@ -387,6 +554,11 @@ export function useLoomState(options: { enableAudio?: boolean } = {}) {
     })
     setSessionBrief(res)
     setSaveResult(null)
+    pushLoomToast({
+      tone: 'info',
+      titleKey: 'toast.obsidianResumed',
+      detail: res.project,
+    })
     playLoomSound('stateChange')
     return res
   }
@@ -461,6 +633,12 @@ export function useLoomState(options: { enableAudio?: boolean } = {}) {
       body: JSON.stringify(body),
     })
     playLoomSound('dispatch')
+    missionStatusesRef.current.set(created.id, created.status)
+    pushLoomToast({
+      tone: 'success',
+      titleKey: 'toast.missionCreated',
+      detail: created.title,
+    })
     setMissions((prev) => [created, ...prev])
     if (payload.mode === 'image') {
       await generateImage({ prompt: trimmed, mission_id: created.id })
@@ -506,6 +684,11 @@ export function useLoomState(options: { enableAudio?: boolean } = {}) {
   const emergencyStop = async () => {
     const resp = await fetchJson<{ stopped?: number }>('/api/emergency-stop', { method: 'POST' })
     const count = typeof resp?.stopped === 'number' ? resp.stopped : 0
+    pushLoomToast({
+      tone: 'error',
+      titleKey: 'toast.emergencyStop',
+      detail: count > 0 ? `${count}` : undefined,
+    })
     if (enableAudio) {
       notifyLoomEvent(
         'Parada total activada',
@@ -514,6 +697,58 @@ export function useLoomState(options: { enableAudio?: boolean } = {}) {
       )
     }
     void refresh()
+  }
+
+  const compileContextCapsule = async (payload: CompileCapsulePayload): Promise<ContextCapsule> => {
+    let result: ContextCapsule
+    if (!online || simulatedOffline) {
+      result = buildDemoContextCapsule(payload)
+    } else {
+      try {
+        result = await fetchJson<ContextCapsule>('/api/capsule', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(payload),
+        })
+      } catch {
+        result = buildDemoContextCapsule(payload)
+      }
+    }
+    if (enableAudio) {
+      playLoomSound('stateChange')
+    }
+    pushLoomToast({
+      tone: 'success',
+      titleKey: 'toast.capsuleCompiled',
+      detail: result.project_name,
+    })
+    return result
+  }
+
+  const previewRoute = async (payload: RoutePreviewPayload): Promise<RoutePreviewResponse> => {
+    let result: RoutePreviewResponse
+    if (!online || simulatedOffline) {
+      result = buildDemoRoutePreview(payload, claudehub)
+    } else {
+      try {
+        result = await fetchJson<RoutePreviewResponse>('/api/route', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(payload),
+        })
+      } catch {
+        result = buildDemoRoutePreview(payload, claudehub)
+      }
+    }
+    if (enableAudio) {
+      playLoomSound(result.blocked_free_providers.length > 0 ? 'alert' : 'stateChange')
+    }
+    pushLoomToast({
+      tone: result.blocked_free_providers.length > 0 ? 'warning' : 'info',
+      titleKey: 'toast.routeSimulated',
+      detail: `${result.provider_id} · ${result.sensitivity}`,
+    })
+    return result
   }
 
   const setupTotp = () =>
@@ -574,5 +809,7 @@ export function useLoomState(options: { enableAudio?: boolean } = {}) {
     setupTotp,
     verifyTotp,
     emergencyStop,
+    compileContextCapsule,
+    previewRoute,
   }
 }

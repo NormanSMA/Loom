@@ -124,8 +124,54 @@ html.island-surface body {
 }
 
 .loom-dot-bg {
+  position: relative;
+  isolation: isolate;
+}
+
+.loom-dot-bg::before {
+  content: "";
+  position: fixed;
+  inset: -32px;
+  pointer-events: none;
+  z-index: 0;
   background-image: radial-gradient(var(--border-subtle) 1px, transparent 1px);
   background-size: 16px 16px;
+  will-change: transform, opacity;
+  animation: loom-dot-drift 20s ease-in-out infinite alternate;
+}
+
+.loom-dot-bg > :not(.fixed) {
+  position: relative;
+  z-index: 1;
+}
+
+@keyframes loom-dot-drift {
+  0% {
+    opacity: 0.58;
+    transform: translate3d(0, 0, 0);
+  }
+  50% {
+    opacity: 0.85;
+    transform: translate3d(16px, 8px, 0);
+  }
+  100% {
+    opacity: 0.64;
+    transform: translate3d(16px, 16px, 0);
+  }
+}
+
+@keyframes loom-toast-progress {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}
+
+.toast-progress-bar {
+  transform-origin: left center;
+  animation: loom-toast-progress var(--toast-duration, 4500ms) linear forwards;
 }
 
 @keyframes loom-pulse {
@@ -393,7 +439,9 @@ html.island-surface body {
   .signal-bar,
   .orb-thinking,
   .orb-thinking::after,
-  .shimmer-text {
+  .shimmer-text,
+  .loom-dot-bg::before,
+  .toast-progress-bar {
     animation: none;
     transform: none;
   }

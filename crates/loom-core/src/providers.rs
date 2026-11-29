@@ -167,6 +167,85 @@ pub fn builtin_providers(omniroute_url: &str) -> Vec<ProviderManifest> {
     ]
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelPreset {
+    pub id: String,
+    pub provider: String,
+    pub model: String,
+    pub effort: Option<String>,
+    pub role: String,
+    pub label: String,
+}
+
+pub fn default_model_presets() -> Vec<ModelPreset> {
+    vec![
+        ModelPreset {
+            id: "auto".to_string(),
+            provider: "auto".to_string(),
+            model: "auto".to_string(),
+            effort: None,
+            role: "auto".to_string(),
+            label: "Auto".to_string(),
+        },
+        ModelPreset {
+            id: "codex:gpt-6.1-terra:high".to_string(),
+            provider: "codex".to_string(),
+            model: "gpt-6.1-terra".to_string(),
+            effort: Some("high".to_string()),
+            role: "orchestrator".to_string(),
+            label: "Codex gpt-6.1-terra (high)".to_string(),
+        },
+        ModelPreset {
+            id: "codex:gpt-6.1-sol:high".to_string(),
+            provider: "codex".to_string(),
+            model: "gpt-6.1-sol".to_string(),
+            effort: Some("high".to_string()),
+            role: "implementer".to_string(),
+            label: "Codex gpt-6.1-sol (high)".to_string(),
+        },
+        ModelPreset {
+            id: "gemini:gemini-4-hydrogen".to_string(),
+            provider: "gemini".to_string(),
+            model: "gemini-4-hydrogen".to_string(),
+            effort: None,
+            role: "reviewer".to_string(),
+            label: "Gemini 4 Hydrogen".to_string(),
+        },
+        ModelPreset {
+            id: "gemini:gemini-3.8-flash".to_string(),
+            provider: "gemini".to_string(),
+            model: "gemini-3.8-flash".to_string(),
+            effort: None,
+            role: "fast".to_string(),
+            label: "Gemini 3.8 Flash".to_string(),
+        },
+        ModelPreset {
+            id: "claude:claude-sonnet-5-5".to_string(),
+            provider: "claude".to_string(),
+            model: "claude-sonnet-5-5".to_string(),
+            effort: None,
+            role: "architect".to_string(),
+            label: "Claude Sonnet 5.5".to_string(),
+        },
+        ModelPreset {
+            id: "opencode:deepseek-v4.1-flash-free".to_string(),
+            provider: "opencode".to_string(),
+            model: "deepseek-v4.1-flash-free".to_string(),
+            effort: None,
+            role: "fast".to_string(),
+            label: "OpenCode DeepSeek v4.1 Flash (free)".to_string(),
+        },
+        ModelPreset {
+            id: "omniroute:norman-rapido".to_string(),
+            provider: "omniroute".to_string(),
+            model: "norman-rapido".to_string(),
+            effort: None,
+            role: "fallback".to_string(),
+            label: "OmniRoute norman-rapido".to_string(),
+        },
+    ]
+}
+
 fn vec_strings(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| (*s).to_string()).collect()
 }
@@ -291,5 +370,22 @@ enabled = true
         assert_eq!(ollama.tier, ProviderTier::Custom);
         assert_eq!(ollama.name, "Ollama Work");
         assert!(ollama.enabled);
+    }
+
+    #[test]
+    fn default_presets_match_current_catalog() {
+        let presets = default_model_presets();
+        let ids: Vec<&str> = presets.iter().map(|p| p.id.as_str()).collect();
+        for expected in [
+            "auto",
+            "codex:gpt-6.1-terra:high",
+            "codex:gpt-6.1-sol:high",
+            "gemini:gemini-4-hydrogen",
+            "gemini:gemini-3.8-flash",
+            "claude:claude-sonnet-5-5",
+            "opencode:deepseek-v4.1-flash-free",
+        ] {
+            assert!(ids.contains(&expected), "falta preset {expected}");
+        }
     }
 }

@@ -25,10 +25,10 @@ use loom_core::commands::{builtin_commands, parse_slash_command};
 use loom_core::config::{LoomConfig, default_providers_dir};
 use loom_core::exchange::{LoomRunRecord, append_loom_run, default_exchange_dir};
 use loom_core::obsidian::{default_vault_dir, resume_project, save_session};
-use loom_core::providers::ProviderRegistry;
+use loom_core::providers::{ProviderRegistry, default_model_presets};
 use loom_core::router::{TaskRole, read_claudehub_quota, route_task};
 use loom_core::skills::SkillIndex;
-use loom_core::types::Sensitivity;
+use loom_core::types::{PrivacyGate, Sensitivity};
 use loom_core::workspaces::{
     ActiveChatView, WorkspaceInfo, dedup_active_chats, discover_local_workspaces,
     normalize_workspace_key,
@@ -113,6 +113,8 @@ pub fn build_router(state: AppState, static_dir: Option<PathBuf>) -> Router {
         .route("/api/workspaces", get(workspaces))
         .route("/api/skills", get(skills))
         .route("/api/commands", get(list_commands))
+        .route("/api/capsule", post(compile_capsule_route))
+        .route("/api/route", post(route_task_route))
         .route("/api/sessions/resume", post(resume_session_route))
         .route("/api/sessions/save", post(save_session_route))
         .route("/api/missions", get(list_missions).post(create_mission))
@@ -230,16 +232,6 @@ async fn skills(State(state): State<AppState>, Query(q): Query<SkillsQuery>) -> 
     Json(matches)
 }
 
-#[derive(Debug, Serialize)]
-struct ModelPreset {
-    id: String,
-    provider: String,
-    model: String,
-    effort: Option<String>,
-    role: String,
-    label: String,
-}
-
 async fn list_commands() -> Json<Value> {
     let jev_enabled = std::env::var("TYPESAFE_API_KEY")
         .ok()
@@ -248,55 +240,152 @@ async fn list_commands() -> Json<Value> {
         .await
         .unwrap_or(false);
 
-    let presets = vec![
-        ModelPreset {
-            id: "codex:gpt-6.1-terra:high".into(),
-            provider: "codex".into(),
-            model: "gpt-6.1-terra".into(),
-            effort: Some("high".into()),
-            role: "orchestrator".into(),
-            label: "Codex gpt-6.1-terra (high)".into(),
-        },
-        ModelPreset {
-            id: "gemini:gemini-4-hydrogen".into(),
-            provider: "gemini".into(),
-            model: "gemini-4-hydrogen".into(),
-            effort: None,
-            role: "reviewer".into(),
-            label: "Gemini 4 Hydrogen".into(),
-        },
-        ModelPreset {
-            id: "gemini:gemini-3.8-flash".into(),
-            provider: "gemini".into(),
-            model: "gemini-3.8-flash".into(),
-            effort: None,
-            role: "fast".into(),
-            label: "Gemini 3.8 Flash".into(),
-        },
-        ModelPreset {
-            id: "omniroute:norman-rapido".into(),
-            provider: "omniroute".into(),
-            model: "norman-rapido".into(),
-            effort: None,
-            role: "fallback".into(),
-            label: "OmniRoute norman-rapido".into(),
-        },
-        ModelPreset {
-            id: "opencode:free".into(),
-            provider: "opencode".into(),
-            model: "free".into(),
-            effort: None,
-            role: "fast".into(),
-            label: "OpenCode free".into(),
-        },
-    ];
+    let presets = default_model_presets();
 
     Json(json!({
         "commands": builtin_commands(),
-        "presets": presets,
+        "presets": &presets,
+        "model_presets": &presets,
         "jev_enabled": jev_enabled,
         "unslop_installed": unslop_installed,
     }))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CapsuleRouteReq {
+    #[serde(default)]
+    repo_root: Option<String>,
+    #[serde(default)]
+    project_slug: Option<String>,
+    #[serde(default)]
+    objective: String,
+    #[serde(default)]
+    allowed_files: Vec<String>,
+    #[serde(default)]
+    verification_cmd: Option<String>,
+    #[serde(default)]
+    skill_names: Vec<String>,
+}
+
+async fn compile_capsule_route(
+    State(state): State<AppState>,
+    Json(req): Json<CapsuleRouteReq>,
+) -> impl IntoResponse {
+    if req.objective.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "objective obligatorio" })),
+        )
+            .into_response();
+    }
+
+    let repo_root = req
+        .repo_root
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+
+    let vault_path = Some(
+        state
+            .config
+            .vault_path
+            .clone()
+            .unwrap_or_else(default_vault_dir),
+    );
+    let capsule_req = CapsuleRequest {
+        repo_root,
+        vault_path,
+        project_slug: req.project_slug.filter(|s| !s.trim().is_empty()),
+        objective: req.objective,
+        allowed_files: req.allowed_files,
+        verification_cmd: req.verification_cmd.filter(|s| !s.trim().is_empty()),
+        skill_names: req.skill_names,
+    };
+
+    match tokio::task::spawn_blocking(move || compile_capsule(&capsule_req)).await {
+        Ok(capsule) => (StatusCode::OK, Json(capsule)).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RouteTaskReq {
+    role: String,
+    sensitivity: String,
+    #[serde(default)]
+    estimated_tokens: Option<usize>,
+}
+
+async fn route_task_route(
+    State(state): State<AppState>,
+    Json(req): Json<RouteTaskReq>,
+) -> impl IntoResponse {
+    let Ok(role) =
+        serde_json::from_value::<TaskRole>(Value::String(req.role.trim().to_ascii_lowercase()))
+    else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": format!("rol desconocido: {}", req.role) })),
+        )
+            .into_response();
+    };
+
+    let Ok(sensitivity) = serde_json::from_value::<Sensitivity>(Value::String(
+        req.sensitivity.trim().to_ascii_lowercase(),
+    )) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": format!("sensibilidad invalida: {}", req.sensitivity) })),
+        )
+            .into_response();
+    };
+
+    let registry =
+        match ProviderRegistry::load(&default_providers_dir(), &state.config.omniroute_url) {
+            Ok(reg) => reg,
+            Err(err) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": err.to_string() })),
+                )
+                    .into_response();
+            }
+        };
+
+    let quota = read_claudehub_quota(None);
+    let _estimated_tokens = req.estimated_tokens.unwrap_or(8000);
+    let blocked_free_providers: Vec<String> = registry
+        .all()
+        .iter()
+        .filter(|p| !PrivacyGate::is_allowed(sensitivity, p.privacy))
+        .map(|p| p.id.clone())
+        .collect();
+
+    match route_task(role, sensitivity, &registry, &quota) {
+        Ok(d) => (
+            StatusCode::OK,
+            Json(json!({
+                "provider_id": d.provider_id,
+                "reason": d.reason,
+                "fallback_chain": d.fallback_chain,
+                "sensitivity": sensitivity,
+                "blocked_free_providers": blocked_free_providers,
+                "quota": quota,
+            })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -597,7 +686,7 @@ async fn create_mission(
 
         let orchestrator_model = req
             .orchestrator_model
-            .filter(|s| !s.trim().is_empty())
+            .filter(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("auto"))
             .or_else(|| Some("codex:gpt-6.1-terra:high".into()));
         let worker_models = if req.worker_models.is_empty() {
             vec!["gemini:gemini-4-hydrogen".into()]
@@ -2532,11 +2621,175 @@ mod tests {
             .iter()
             .filter_map(|p| p.get("id").and_then(Value::as_str))
             .collect();
+        assert!(preset_ids.contains(&"auto"));
         assert!(preset_ids.contains(&"codex:gpt-6.1-terra:high"));
+        assert!(preset_ids.contains(&"codex:gpt-6.1-sol:high"));
         assert!(preset_ids.contains(&"gemini:gemini-4-hydrogen"));
         assert!(preset_ids.contains(&"gemini:gemini-3.8-flash"));
+        assert!(preset_ids.contains(&"claude:claude-sonnet-5-5"));
+        assert!(preset_ids.contains(&"opencode:deepseek-v4.1-flash-free"));
         assert!(preset_ids.contains(&"omniroute:norman-rapido"));
-        assert!(preset_ids.contains(&"opencode:free"));
+        assert!(val["model_presets"].is_array());
+    }
+
+    #[tokio::test]
+    async fn compiles_capsule_via_http_and_detects_tokens_and_memory() {
+        let root = std::env::temp_dir().join(format!("loomd-cap-{}", Uuid::new_v4()));
+        let repo = root.join("mi-app");
+        let missing_vault = root.join("vault-no-existe");
+        std::fs::create_dir_all(repo.join(".loom")).unwrap();
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join(".loom/status.md"), "Estado local").unwrap();
+        std::fs::write(repo.join("pnpm-lock.yaml"), "").unwrap();
+        std::fs::write(repo.join("tailwind.config.ts"), "").unwrap();
+        std::fs::write(repo.join("src/globals.css"), "").unwrap();
+
+        let cfg = LoomConfig {
+            vault_path: Some(missing_vault),
+            ..Default::default()
+        };
+        let state = AppState::new(cfg, true);
+        let app = build_router(state, None);
+
+        let bad_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/capsule")
+                    .header("host", "127.0.0.1:4321")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"objective":"   "}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        let ok_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/capsule")
+                    .header("host", "127.0.0.1:4321")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "repo_root": repo.to_string_lossy(),
+                            "objective": "Crear panel accesible",
+                            "allowed_files": ["src/App.tsx"],
+                            "verification_cmd": "pnpm web:test",
+                            "skill_names": ["unslop"]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(ok_resp.into_body(), 32768)
+            .await
+            .unwrap();
+        let cap: loom_core::capsule::ContextCapsule = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(cap.memory_mode, "loom_local");
+        assert!(cap.status_path.is_some());
+        assert_eq!(cap.design_tokens.package_manager.as_deref(), Some("pnpm"));
+        assert!(cap.design_tokens.has_tailwind);
+        assert!(cap.rendered_prompt.contains("Crear panel accesible"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn routes_task_and_blocks_free_providers_when_confidential() {
+        let (app, _) = test_app();
+
+        let bad_role = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/route")
+                    .header("host", "127.0.0.1:4321")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"role":"unknown_role","sensitivity":"internal"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_role.status(), StatusCode::BAD_REQUEST);
+
+        let internal_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/route")
+                    .header("host", "127.0.0.1:4321")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"role":"long_context","sensitivity":"internal"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(internal_resp.status(), StatusCode::OK);
+        let internal_bytes = axum::body::to_bytes(internal_resp.into_body(), 16384)
+            .await
+            .unwrap();
+        let internal_val: Value = serde_json::from_slice(&internal_bytes).unwrap();
+        assert_eq!(
+            internal_val.get("provider_id").and_then(Value::as_str),
+            Some("gemini")
+        );
+        assert_eq!(
+            internal_val
+                .get("blocked_free_providers")
+                .and_then(Value::as_array)
+                .map(Vec::len),
+            Some(0)
+        );
+
+        let conf_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/route")
+                    .header("host", "127.0.0.1:4321")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"role":"fast_free","sensitivity":"confidential","estimated_tokens":12000}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(conf_resp.status(), StatusCode::OK);
+        let conf_bytes = axum::body::to_bytes(conf_resp.into_body(), 16384)
+            .await
+            .unwrap();
+        let conf_val: Value = serde_json::from_slice(&conf_bytes).unwrap();
+        let blocked: Vec<&str> = conf_val["blocked_free_providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(blocked.contains(&"gemini"));
+        assert!(blocked.contains(&"opencode"));
+        assert!(blocked.contains(&"omniroute"));
+        let chosen = conf_val.get("provider_id").and_then(Value::as_str).unwrap();
+        assert_ne!(chosen, "gemini");
+        assert_ne!(chosen, "opencode");
+        assert_ne!(chosen, "omniroute");
+        assert_eq!(
+            conf_val.get("sensitivity").and_then(Value::as_str),
+            Some("confidential")
+        );
     }
 
     #[tokio::test]

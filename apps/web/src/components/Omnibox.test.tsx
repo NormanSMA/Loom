@@ -5,10 +5,30 @@ import { I18nProvider } from '../i18n'
 import type { MissionView } from '../types/api'
 import { Omnibox } from './Omnibox'
 import { OrchestratorPanel } from './OrchestratorPanel'
+import { clearLoomToasts } from './ToastHost'
 
 describe('Omnibox slash autocomplete and presets', () => {
   afterEach(() => {
     cleanup()
+    clearLoomToasts()
+  })
+
+  it('opens slash menu from quick / button when empty without selected project', () => {
+    const onSubmit = vi.fn(async () => {})
+    render(
+      <I18nProvider>
+        <Omnibox onSubmit={onSubmit} />
+      </I18nProvider>,
+    )
+
+    const slashBtn = screen.getByRole('button', { name: 'Abrir comandos slash' })
+    fireEvent.click(slashBtn)
+
+    const input = screen.getByRole('combobox', { name: /Describe una misión/ }) as HTMLInputElement
+    expect(document.activeElement).toBe(input)
+    expect(input.value).toBe('/')
+    expect(screen.getByRole('listbox')).toBeTruthy()
+    expect(screen.getByRole('option', { name: /\/orquestar/ })).toBeTruthy()
   })
 
   it('opens accessible slash command listbox and navigates with keyboard', async () => {
@@ -216,6 +236,7 @@ describe('App /retomar and /save routing', () => {
 
   afterEach(() => {
     cleanup()
+    clearLoomToasts()
     vi.restoreAllMocks()
     vi.unstubAllGlobals()
     storage.clear()
